@@ -70,13 +70,14 @@ export function createAdminApp() {
     next();
   }
 
-  app.get('/api/admin/overview', requireAuth, requireAdmin, (_req, res) => {
+  app.get('/api/admin/overview', requireAuth, requireAdmin, (req, res) => {
+    const reqHost = req.get('host') || '';
     const plans = db.prepare('SELECT * FROM plans').all().map((p) => ({
       ...p,
       price_monthly_inr: Number(p.price_monthly_inr ?? Math.round((p.price_monthly_usd || 0) * 85)),
       modules: JSON.parse(p.modules_json),
     }));
-    const tenants = db.prepare('SELECT * FROM tenants ORDER BY created_at DESC').all().map(enrichTenant);
+    const tenants = db.prepare('SELECT * FROM tenants ORDER BY created_at DESC').all().map((t) => enrichTenant(t, reqHost));
     const planMap = new Map(plans.map((p) => [p.id, p]));
 
     const totals = tenants.reduce(
@@ -210,7 +211,7 @@ export function createAdminApp() {
     db.prepare('INSERT INTO activity_logs (tenant_id, device_id, actor, event_type, severity, message, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)')
       .run(id, null, req.user.name, 'TENANT_PROVISIONED', 'success', `Provisioned ${cleanSlug}.npsuremdm.io (${dLim} Devices, ${iLim} npIDP).`, ts);
 
-    const enriched = enrichTenant(db.prepare('SELECT * FROM tenants WHERE id = ?').get(id));
+    const enriched = enrichTenant(db.prepare('SELECT * FROM tenants WHERE id = ?').get(id), req.get('host') || '');
     res.status(201).json({
       tenant: enriched,
       customerAdmin: { email: primary_admin_email.trim(), password: initialPassword },
@@ -269,7 +270,7 @@ export function createAdminApp() {
     db.prepare('INSERT INTO activity_logs (tenant_id, device_id, actor, event_type, severity, message, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)')
       .run(tenant.id, null, req.user.name, 'LICENSE_UPDATED', 'success', `Updated ${tenant.name}: ${device_limit} Dev, ${idp_limit} npIDP (${tier}/${status}).`, ts);
 
-    res.json({ tenant: enrichTenant(db.prepare('SELECT * FROM tenants WHERE id = ?').get(tenant.id)) });
+    res.json({ tenant: enrichTenant(db.prepare('SELECT * FROM tenants WHERE id = ?').get(tenant.id), req.get('host') || '') });
   });
 
   const distDir = path.join(__dirname, '..', 'dist');

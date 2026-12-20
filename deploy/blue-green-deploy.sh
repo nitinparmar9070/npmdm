@@ -25,13 +25,9 @@ SLOT_FILE="$SHARED_DIR/active_slot"
 if [[ "$ENV_NAME" == "prod" ]]; then
   BLUE_ADMIN=4201; BLUE_CUST=4101
   GREEN_ADMIN=4202; GREEN_CUST=4102
-  ADMIN_HOSTS="npadmin.kritva.com, npadmin.74-225-248-198.sslip.io"
-  CUST_HOSTS="mpa.kritva.com, mpa.74-225-248-198.sslip.io, np.74-225-248-198.sslip.io"
 else
   BLUE_ADMIN=5201; BLUE_CUST=5101
   GREEN_ADMIN=5202; GREEN_CUST=5102
-  ADMIN_HOSTS="stagenpadmin.kritva.com, stagenpadmin.74-225-248-198.sslip.io"
-  CUST_HOSTS="stagempa.kritva.com, stagempa.74-225-248-198.sslip.io, stagenp.74-225-248-198.sslip.io"
 fi
 
 mkdir -p "$SHARED_DIR/data/packages" "$RELEASES_DIR"
@@ -103,30 +99,64 @@ if [[ "$OK" -ne 1 ]]; then
 fi
 echo "Health check PASSED for $NEW_APP."
 
-# 6. Atomically flip Caddy reverse proxy to the healthy slot
-TMP_CADDY="/tmp/${ENV_NAME}.caddy.new"
-cat > "$TMP_CADDY" <<EOF
-${ADMIN_HOSTS} {
-  encode zstd gzip
-  reverse_proxy 127.0.0.1:${TARGET_ADMIN}
+# 6. Persist this env's active ports so Caddyfile always routes both prod & stage correctly
+echo "$TARGET_ADMIN" > "$SHARED_DIR/active_admin_port"
+echo "$TARGET_CUST" > "$SHARED_DIR/active_cust_port"
+echo "$TARGET_SLOT" > "$SLOT_FILE"
+ln -sfn "$RELEASE_DIR" "$SHARED_DIR/current"
+
+PROD_ADMIN="$(cat "$BASE_DIR/shared/prod/active_admin_port" 2>/dev/null || echo 4201)"
+PROD_CUST="$(cat "$BASE_DIR/shared/prod/active_cust_port" 2>/dev/null || echo 4101)"
+STAGE_ADMIN="$(cat "$BASE_DIR/shared/stage/active_admin_port" 2>/dev/null || echo 5201)"
+STAGE_CUST="$(cat "$BASE_DIR/shared/stage/active_cust_port" 2>/dev/null || echo 5101)"
+
+TMP_CF="/tmp/Caddyfile.new"
+cat > "$TMP_CF" <<EOF
+{
+  email admin@kritva.com
+  on_demand_tls {
+    ask http://127.0.0.1:${PROD_CUST}/api/public/tls-allow
+  }
 }
 
-${CUST_HOSTS} {
+npadmin.kritva.com, npadmin.74-225-248-198.sslip.io {
   encode zstd gzip
-  reverse_proxy 127.0.0.1:${TARGET_CUST}
+  reverse_proxy 127.0.0.1:${PROD_ADMIN}
+}
+
+stagenpadmin.kritva.com, stagenpadmin.74-225-248-198.sslip.io {
+  encode zstd gzip
+  reverse_proxy 127.0.0.1:${STAGE_ADMIN}
+}
+
+mpa.kritva.com, mpa.74-225-248-198.sslip.io, np.74-225-248-198.sslip.io {
+  encode zstd gzip
+  reverse_proxy 127.0.0.1:${PROD_CUST}
+}
+
+stagempa.kritva.com, stagempa.74-225-248-198.sslip.io, stagenp.74-225-248-198.sslip.io {
+  encode zstd gzip
+  reverse_proxy 127.0.0.1:${STAGE_CUST}
+}
+
+https:// {
+  tls {
+    on_demand
+  }
+  encode zstd gzip
+  @is_stage header_regexp Host ^stage[a-z0-9-]+\.(74-225-248-198\.sslip\.io|kritva\.com)$
+  reverse_proxy @is_stage 127.0.0.1:${STAGE_CUST}
+  reverse_proxy 127.0.0.1:${PROD_CUST}
 }
 EOF
 
-sudo install -m 644 "$TMP_CADDY" "/etc/caddy/sites/${ENV_NAME}.caddy"
-rm -f "$TMP_CADDY"
+sudo install -m 644 "$TMP_CF" /etc/caddy/Caddyfile
+rm -f "$TMP_CF"
 
 sudo caddy validate --config /etc/caddy/Caddyfile
 sudo systemctl reload caddy
 
-# 7. Record active slot, update symlink, stop previous slot, persist PM2
-echo "$TARGET_SLOT" > "$SLOT_FILE"
-ln -sfn "$RELEASE_DIR" "$SHARED_DIR/current"
-
+# 7. Stop previous slot & save PM2 list
 if [[ "$CURRENT_SLOT" != "none" ]]; then
   echo "Stopping previous slot: $OLD_APP"
   pm2 delete "$OLD_APP" >/dev/null 2>&1 || true

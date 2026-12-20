@@ -112,13 +112,30 @@ export function createCustomerApp() {
     res.json({ ok: true, portal: 'customer', port: 4100, timestamp: nowTs() });
   });
 
+  // Caddy on-demand TLS authorization gate: ONLY issues certs for real tenants or configured hosts
+  app.get('/api/public/tls-allow', (req, res) => {
+    const domain = String(req.query.domain || '').toLowerCase().trim();
+    if (!domain) return res.status(400).send('missing domain');
+    const baseDomain = getBaseDomain();
+    const allowedSuffixes = [`.${baseDomain}`, '.74-225-248-198.sslip.io'];
+    const suffix = allowedSuffixes.find((s) => domain.endsWith(s));
+    if (!suffix) return res.status(403).send('forbidden domain');
+    const label = domain.slice(0, -suffix.length);
+    const reserved = new Set(['npadmin', 'stagenpadmin', 'np', 'stagenp', 'portal', 'stageportal']);
+    if (reserved.has(label)) return res.status(200).send('ok');
+    const slug = label.startsWith('stage') && label.length > 5 ? label.slice(5) : label;
+    const exists = db.prepare('SELECT id FROM tenants WHERE slug = ?').get(slug);
+    if (exists) return res.status(200).send('ok');
+    return res.status(403).send('unknown tenant');
+  });
+
   // Resolves ONLY the workspace matching the requested Host subdomain (never leaks other customers!)
   app.get('/api/public/workspace', (req, res) => {
     const slug = resolveSlugFromReq(req);
     if (!slug) return res.json({ resolved: false });
     const t = db.prepare('SELECT id, name, slug, plan_tier, status FROM tenants WHERE slug = ?').get(slug);
     if (!t) return res.status(404).json({ resolved: false, error: `Workspace "${slug}" does not exist.` });
-    res.json({ resolved: true, tenant: { ...t, prod_url: buildTenantPublicUrl(t.slug) } });
+    res.json({ resolved: true, tenant: { ...t, prod_url: buildTenantPublicUrl(t.slug, req.get('host') || '') } });
   });
 
   // Verify tenant slug exists before redirecting from bare Workspace Finder
@@ -130,7 +147,7 @@ export function createCustomerApp() {
     const host = String(req.headers.host || '').toLowerCase();
     const redirectUrl = host.includes('localhost')
       ? `http://${t.slug}.localhost:4100/`
-      : `${buildTenantPublicUrl(t.slug)}/`;
+      : `${buildTenantPublicUrl(t.slug, host)}/`;
     res.json({ slug: t.slug, name: t.name, redirectUrl });
   });
 

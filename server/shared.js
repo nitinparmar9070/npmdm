@@ -63,7 +63,12 @@ export function getPortalScheme() {
   return String(process.env.PORTAL_SCHEME || 'http').toLowerCase().trim();
 }
 
-export function buildTenantPublicUrl(slug) {
+export function buildTenantPublicUrl(slug, reqHost = '') {
+  const h = String(reqHost || '').split(':')[0].toLowerCase().trim();
+  if (h.endsWith('.74-225-248-198.sslip.io')) {
+    const prefix = h.startsWith('stage') ? 'stage' : '';
+    return `https://${prefix}${slug}.74-225-248-198.sslip.io`;
+  }
   const base = getBaseDomain();
   const prefix = getCustomerHostPrefix();
   const scheme = getPortalScheme();
@@ -71,7 +76,7 @@ export function buildTenantPublicUrl(slug) {
   return `${scheme}://${prefix}${slug}.${base}${port}`;
 }
 
-export function enrichTenant(t) {
+export function enrichTenant(t, reqHost = '') {
   const lic = db.prepare('SELECT * FROM tenant_licenses WHERE tenant_id = ?').get(t.id) || {};
   const devStats = db.prepare(`
     SELECT
@@ -81,11 +86,12 @@ export function enrichTenant(t) {
     FROM devices WHERE tenant_id = ?
   `).get(t.id);
   const adminUsed = db.prepare("SELECT COUNT(*) AS c FROM users WHERE tenant_id = ? AND scope = 'customer'").get(t.id).c;
+  const resolvedUrl = buildTenantPublicUrl(t.slug, reqHost);
 
   return {
     ...t,
-    local_url: buildTenantPublicUrl(t.slug),
-    prod_url: buildTenantPublicUrl(t.slug),
+    local_url: resolvedUrl,
+    prod_url: resolvedUrl,
     license: {
       device_limit: lic.device_limit ?? 0,
       device_used: devStats.device_used || 0,
