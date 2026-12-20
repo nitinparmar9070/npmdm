@@ -76,7 +76,7 @@ export async function buildWindowsAgentExe({
   const cleanDefaultEmail = String(defaultEmail || '').trim().toLowerCase();
   const hash = crypto
     .createHash('sha1')
-    .update(`agent-v5.2-gui|${slug}|${token}|${effectiveAccountId}|${defaultGroup}|${defaultDual}|${defaultNameMode}|${cleanDefaultEmail}|${defaultOsLogin}|${normalizedServerUrl}|${effectiveLanUrl}`)
+    .update(`agent-v5.2.1-gui|${slug}|${token}|${effectiveAccountId}|${defaultGroup}|${defaultDual}|${defaultNameMode}|${cleanDefaultEmail}|${defaultOsLogin}|${normalizedServerUrl}|${effectiveLanUrl}`)
     .digest('hex')
     .slice(0, 10);
   const outExe = path.join(pkgDir, `npsuremdm-agent-${slug}-${hash}.exe`);
@@ -207,9 +207,15 @@ namespace NpSureMdmAgent {
       return fallback;
     }
 
+    public static string StripSlash(string url) {
+      string s = url ?? "";
+      while (s.Length > 0 && s[s.Length - 1] == '/') s = s.Substring(0, s.Length - 1);
+      return s;
+    }
+
     public static string NormalizeServerUrl(string url) {
       string s = string.IsNullOrWhiteSpace(url) ? DefaultServerUrl : url.Trim();
-      s = s.TrimEnd('/');
+      s = StripSlash(s);
       try {
         if (!s.StartsWith("http://", StringComparison.OrdinalIgnoreCase) && !s.StartsWith("https://", StringComparison.OrdinalIgnoreCase)) {
           s = "https://" + s;
@@ -331,15 +337,15 @@ namespace NpSureMdmAgent {
         string portPart = uri.IsDefaultPort ? "" : (":" + uri.Port);
         if (uri.Host.EndsWith(".localhost", StringComparison.OrdinalIgnoreCase) || string.Equals(uri.Host, "localhost", StringComparison.OrdinalIgnoreCase)) {
           list.Add(new EndpointTarget(uri.Scheme + "://127.0.0.1" + portPart, hostHdr));
-          if (!string.IsNullOrWhiteSpace(fallbackLan)) list.Add(new EndpointTarget(fallbackLan.TrimEnd('/'), hostHdr));
-          if (!string.IsNullOrWhiteSpace(LanServerUrl) && LanServerUrl != fallbackLan) list.Add(new EndpointTarget(LanServerUrl.TrimEnd('/'), hostHdr));
+          if (!string.IsNullOrWhiteSpace(fallbackLan)) list.Add(new EndpointTarget(StripSlash(fallbackLan), hostHdr));
+          if (!string.IsNullOrWhiteSpace(LanServerUrl) && LanServerUrl != fallbackLan) list.Add(new EndpointTarget(StripSlash(LanServerUrl), hostHdr));
         } else {
           // Cloud URL: only connect to normalized HTTPS/HTTP host (never VM private LAN IP!)
-          list.Add(new EndpointTarget(primary.TrimEnd('/'), hostHdr));
-          if (!string.IsNullOrWhiteSpace(fallbackLan)) list.Add(new EndpointTarget(fallbackLan.TrimEnd('/'), hostHdr));
+          list.Add(new EndpointTarget(StripSlash(primary), hostHdr));
+          if (!string.IsNullOrWhiteSpace(fallbackLan)) list.Add(new EndpointTarget(StripSlash(fallbackLan), hostHdr));
         }
       } catch {
-        list.Add(new EndpointTarget(primary.TrimEnd('/'), ""));
+        list.Add(new EndpointTarget(StripSlash(primary), ""));
       }
       return list;
     }
@@ -463,11 +469,11 @@ namespace NpSureMdmAgent {
       foreach (var t in targets) {
         try {
           string finalBase;
-          string endpoint = t.ConnectUrl.TrimEnd('/') + "/api/agent/enroll";
+          string endpoint = StripSlash(t.ConnectUrl) + "/api/agent/enroll";
           WriteLog("Connecting to " + endpoint + " (Email=" + finalEmail + ", OSLogin=" + osLogin + ")...");
           respBody = PostJsonFollowRedirect(endpoint, t.HostHeader, json, out finalBase);
           res.Ok = true;
-          res.UsedUrl = finalBase.Replace("/api/agent/enroll", "").TrimEnd('/');
+          res.UsedUrl = StripSlash(finalBase.Replace("/api/agent/enroll", ""));
           res.IdpSynced = ExtractJsonBool(respBody, "idp_synced", false);
           res.UserEmail = ExtractJsonValue(respBody, "user_email");
           if (string.IsNullOrEmpty(res.UserEmail)) res.UserEmail = finalEmail;
@@ -550,7 +556,7 @@ namespace NpSureMdmAgent {
     bool enrollBusy = false;
 
     public AgentForm() {
-      Text = "npsuremdm Windows Agent v5.2";
+      Text = "npsuremdm Windows Agent v5.2.1";
       ClientSize = new Size(504, 640);
       FormBorderStyle = FormBorderStyle.FixedDialog;
       MaximizeBox = false;
@@ -562,7 +568,7 @@ namespace NpSureMdmAgent {
       var badge = new Panel { Location = new Point(16, 18), Size = new Size(38, 38), BackColor = Color.FromArgb(67, 56, 202) };
       var badgeTxt = new Label { Text = "NP", ForeColor = Color.White, Font = new Font("Segoe UI", 12f, FontStyle.Bold), Dock = DockStyle.Fill, TextAlign = ContentAlignment.MiddleCenter };
       badge.Controls.Add(badgeTxt);
-      var title = new Label { Text = "npsuremdm Agent v5.2", ForeColor = Color.White, Font = new Font("Segoe UI", 12.5f, FontStyle.Bold), Location = new Point(64, 15), AutoSize = true };
+      var title = new Label { Text = "npsuremdm Agent v5.2.1", ForeColor = Color.White, Font = new Font("Segoe UI", 12.5f, FontStyle.Bold), Location = new Point(64, 15), AutoSize = true };
       var sub = new Label { Text = AgentCore.TenantName + "  (" + AgentCore.TenantSlug + ".npsuremdm.io)", ForeColor = Color.FromArgb(148, 163, 184), Font = new Font("Segoe UI", 8.5f), Location = new Point(65, 42), Size = new Size(305, 18) };
       lblStatus = new Label { Text = "● Ready", ForeColor = Color.FromArgb(52, 211, 153), Font = new Font("Segoe UI", 9f, FontStyle.Bold), Location = new Point(374, 26), Size = new Size(116, 22), TextAlign = ContentAlignment.MiddleRight };
       header.Controls.AddRange(new Control[] { badge, title, sub, lblStatus });
