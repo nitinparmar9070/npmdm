@@ -1,0 +1,14 @@
+node_modules/
+dist/
+data/
+*.sqlite
+*.sqlite-*
+*.pem
+*.key
+.env
+.env.*
+!.env.example
+credentials.txt
+*.log
+.DS_Store
+Thumbs.db

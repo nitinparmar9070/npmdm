@@ -1,0 +1,64 @@
+name: Deploy npmdm (Blue-Green)
+
+on:
+  push:
+    branches:
+      - main
+      - stage
+  workflow_dispatch:
+    inputs:
+      target_env:
+        description: 'Target environment'
+        required: true
+        type: choice
+        options:
+          - stage
+          - prod
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 24 LTS
+        uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+          cache: 'npm'
+
+      - name: Install dependencies and build frontend
+        run: |
+          npm ci
+          npm run build
+
+      - name: Package release tarball
+        run: |
+          tar -czf release.tar.gz dist server package.json package-lock.json deploy
+
+      - name: Determine environment
+        id: env
+        run: |
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            echo "name=${{ github.event.inputs.target_env }}" >> "$GITHUB_OUTPUT"
+          elif [ "${{ github.ref_name }}" = "main" ]; then
+            echo "name=prod" >> "$GITHUB_OUTPUT"
+          else
+            echo "name=stage" >> "$GITHUB_OUTPUT"
+          fi
+          echo "tag=${GITHUB_SHA::8}-$(date +%Y%m%d%H%M%S)" >> "$GITHUB_OUTPUT"
+
+      - name: Configure SSH
+        run: |
+          mkdir -p ~/.ssh
+          echo "${{ secrets.AZURE_VM_SSH_KEY }}" > ~/.ssh/deploy_key
+          chmod 600 ~/.ssh/deploy_key
+          ssh-keyscan -H "${{ secrets.AZURE_VM_HOST }}" >> ~/.ssh/known_hosts 2>/dev/null || true
+
+      - name: Upload release and run blue-green switch
+        run: |
+          REMOTE_TAR="/tmp/npmdm-${{ steps.env.outputs.name }}-${{ steps.env.outputs.tag }}.tar.gz"
+          scp -i ~/.ssh/deploy_key -o StrictHostKeyChecking=no release.tar.gz "${{ secrets.AZURE_VM_USER }}@${{ secrets.AZURE_VM_HOST }}:${REMOTE_TAR}"
+          ssh -i ~/.ssh/deploy_key -o StrictHostKeyChecking=no "${{ secrets.AZURE_VM_USER }}@${{ secrets.AZURE_VM_HOST }}" "bash /opt/npmdm/bin/blue-green-deploy.sh '${{ steps.env.outputs.name }}' '${REMOTE_TAR}' '${{ steps.env.outputs.tag }}'"
+          rm -f ~/.ssh/deploy_key
