@@ -18,6 +18,9 @@ import {
   Eye,
   EyeOff,
   KeyRound,
+  Pencil,
+  CalendarPlus,
+  Power,
 } from 'lucide-react';
 import { apiRequest, getToken, setToken } from '../api.js';
 import { NpLogo } from '../components/Logo.jsx';
@@ -102,6 +105,9 @@ export function AdminPortal() {
     modules: ['uem', 'apps', 'remote', 'kiosk', 'idp', 'patch'],
   });
   const [editForm, setEditForm] = useState(null);
+  const [orgModal, setOrgModal] = useState(null); // { id, slug, name, industry, region, primary_admin_name, primary_admin_email }
+  const [renewModal, setRenewModal] = useState(null); // { tenant, months, valid_until, activate, note }
+  const [statusConfirm, setStatusConfirm] = useState(null); // { tenant, targetStatus, reason }
 
   async function loadOverview() {
     const data = await apiRequest('/api/admin/overview', {}, 'admin');
@@ -258,6 +264,93 @@ export function AdminPortal() {
       setToast({ kind: 'err', title: 'Password reset failed', detail: err.message });
     } finally {
       setResetBusy(false);
+    }
+  }
+
+  function addMonthsToDate(baseStr, months) {
+    const today = new Date().toISOString().slice(0, 10);
+    const start = baseStr && baseStr > today ? baseStr : today;
+    const d = new Date(`${start}T00:00:00Z`);
+    d.setUTCMonth(d.getUTCMonth() + months);
+    return d.toISOString().slice(0, 10);
+  }
+
+  function openOrgEdit(t) {
+    setOrgModal({
+      id: t.id,
+      slug: t.slug,
+      name: t.name,
+      industry: t.industry || 'Enterprise IT',
+      region: t.region || 'India (ap-south-1)',
+      primary_admin_name: t.primary_admin_name,
+      primary_admin_email: t.primary_admin_email,
+    });
+  }
+
+  async function submitOrgEdit(e) {
+    e.preventDefault();
+    try {
+      await apiRequest(`/api/admin/tenants/${orgModal.id}`, { method: 'PATCH', body: JSON.stringify(orgModal) }, 'admin');
+      setToast({ kind: 'ok', title: 'Tenant updated', detail: `Saved organization details for "${orgModal.name}".` });
+      setOrgModal(null);
+      await loadOverview();
+    } catch (err) {
+      setToast({ kind: 'err', title: 'Edit failed', detail: err.message });
+    }
+  }
+
+  function openRenew(t) {
+    setRenewModal({
+      tenant: t,
+      months: 12,
+      valid_until: addMonthsToDate(t.license.valid_until, 12),
+      activate: true,
+      note: '',
+    });
+  }
+
+  async function submitRenew(e) {
+    e.preventDefault();
+    try {
+      const res = await apiRequest(
+        `/api/admin/tenants/${renewModal.tenant.id}/renew`,
+        {
+          method: 'POST',
+          body: JSON.stringify({
+            months: renewModal.months,
+            valid_until: renewModal.valid_until,
+            activate: renewModal.activate,
+            note: renewModal.note,
+          }),
+        },
+        'admin'
+      );
+      setToast({ kind: 'ok', title: 'Subscription renewed', detail: `${renewModal.tenant.name} renewed until ${res.valid_until}.` });
+      setRenewModal(null);
+      await loadOverview();
+    } catch (err) {
+      setToast({ kind: 'err', title: 'Renewal failed', detail: err.message });
+    }
+  }
+
+  async function confirmStatusChange(e) {
+    e.preventDefault();
+    const { tenant, targetStatus, reason } = statusConfirm;
+    try {
+      await apiRequest(
+        `/api/admin/tenants/${tenant.id}/status`,
+        { method: 'POST', body: JSON.stringify({ status: targetStatus, reason }) },
+        'admin'
+      );
+      setToast({
+        kind: 'ok',
+        title: targetStatus === 'Suspended' ? 'Tenant deactivated' : 'Tenant activated',
+        detail: `${tenant.name} is now ${targetStatus}.`,
+      });
+      setStatusConfirm(null);
+      await loadOverview();
+    } catch (err) {
+      setToast({ kind: 'err', title: 'Status change failed', detail: err.message });
     }
   }
 
@@ -581,7 +674,21 @@ export function AdminPortal() {
                           <div style={{ color: 'var(--ink-muted)' }}>Admins: {t.license.admin_seat_used}/{t.license.admin_seat_limit}</div>
                         </td>
                         <td style={{ textAlign: 'right' }}>
-                          <div style={{ display: 'inline-flex', gap: 6 }}>
+                          <div style={{ display: 'inline-flex', gap: 5, flexWrap: 'wrap', justifyContent: 'flex-end' }}>
+                            <button className="btn-secondary btn-sm" title="Edit Tenant Details" onClick={() => openOrgEdit(t)}>
+                              <Pencil size={12} /> Edit
+                            </button>
+                            <button className="btn-secondary btn-sm" title="Renew Subscription" onClick={() => openRenew(t)}>
+                              <CalendarPlus size={12} /> Renew
+                            </button>
+                            <button
+                              className={t.status === 'Suspended' ? 'btn-secondary btn-sm' : 'btn-danger-soft btn-sm'}
+                              style={t.status === 'Suspended' ? { color: '#059669', borderColor: '#A7F3D0', background: '#ECFDF5' } : undefined}
+                              title={t.status === 'Suspended' ? 'Reactivate Tenant' : 'Deactivate / Suspend Tenant'}
+                              onClick={() => setStatusConfirm({ tenant: t, targetStatus: t.status === 'Suspended' ? 'Active' : 'Suspended', reason: '' })}
+                            >
+                              <Power size={12} /> {t.status === 'Suspended' ? 'Activate' : 'Deactivate'}
+                            </button>
                             <button className="btn-secondary btn-sm" onClick={() => openEditDrawer(t)}>
                               <SlidersHorizontal size={12} /> Quotas
                             </button>
@@ -999,6 +1106,128 @@ export function AdminPortal() {
               </form>
             )}
           </div>
+        </div>
+      )}
+
+      {/* EDIT TENANT DETAILS MODAL */}
+      {orgModal && (
+        <div className="modal-backdrop" onClick={() => setOrgModal(null)}>
+          <form className="modal-card" style={{ maxWidth: 480 }} onSubmit={submitOrgEdit} onClick={(e) => e.stopPropagation()}>
+            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 14 }}>
+              <div>
+                <h3 style={{ margin: 0 }}>Edit Tenant</h3>
+                <div className="mono" style={{ fontSize: 11.5, color: 'var(--ink-muted)' }}>Slug: {orgModal.slug} (locked)</div>
+              </div>
+              <button type="button" className="btn-ghost btn-sm" onClick={() => setOrgModal(null)}><X size={16} /></button>
+            </div>
+            <div className="field">
+              <label>Organization Name</label>
+              <input value={orgModal.name} onChange={(e) => setOrgModal({ ...orgModal, name: e.target.value })} required />
+            </div>
+            <div className="two-col">
+              <div className="field">
+                <label>Industry</label>
+                <input value={orgModal.industry} onChange={(e) => setOrgModal({ ...orgModal, industry: e.target.value })} />
+              </div>
+              <div className="field">
+                <label>Region</label>
+                <input value={orgModal.region} onChange={(e) => setOrgModal({ ...orgModal, region: e.target.value })} />
+              </div>
+            </div>
+            <div className="field">
+              <label>Primary Admin Name</label>
+              <input value={orgModal.primary_admin_name} onChange={(e) => setOrgModal({ ...orgModal, primary_admin_name: e.target.value })} required />
+            </div>
+            <div className="field">
+              <label>Primary Admin Email</label>
+              <input type="email" value={orgModal.primary_admin_email} onChange={(e) => setOrgModal({ ...orgModal, primary_admin_email: e.target.value })} required />
+            </div>
+            <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 8 }}>
+              <button type="button" className="btn-secondary" onClick={() => setOrgModal(null)}>Cancel</button>
+              <button type="submit" className="btn-primary">Save Changes</button>
+            </div>
+          </form>
+        </div>
+      )}
+
+      {/* RENEW SUBSCRIPTION MODAL */}
+      {renewModal && (() => {
+        const planObj = (overview?.plans || []).find((p) => p.id === renewModal.tenant.plan_id);
+        const monthlyInr = (renewModal.tenant.license.device_limit || 0) * (planObj?.price_monthly_inr || 0);
+        const estTotal = monthlyInr * (renewModal.months || 0);
+        return (
+          <div className="modal-backdrop" onClick={() => setRenewModal(null)}>
+            <form className="modal-card" style={{ maxWidth: 480 }} onSubmit={submitRenew} onClick={(e) => e.stopPropagation()}>
+              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 12 }}>
+                <div>
+                  <h3 style={{ margin: 0 }}>Renew Subscription</h3>
+                  <div style={{ fontSize: 12, color: 'var(--ink-muted)' }}>{renewModal.tenant.name} • Current Exp: <span className="mono">{renewModal.tenant.license.valid_until}</span></div>
+                </div>
+                <button type="button" className="btn-ghost btn-sm" onClick={() => setRenewModal(null)}><X size={16} /></button>
+              </div>
+              <div className="field">
+                <label>Quick Renewal Term</label>
+                <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
+                  {[[1, '+1 Mo'], [3, '+3 Mo'], [6, '+6 Mo'], [12, '+1 Yr'], [24, '+2 Yr']].map(([m, lbl]) => (
+                    <button
+                      key={m}
+                      type="button"
+                      className={renewModal.months === m ? 'btn-primary btn-sm' : 'btn-secondary btn-sm'}
+                      onClick={() => setRenewModal((p) => ({ ...p, months: m, valid_until: addMonthsToDate(p.tenant.license.valid_until, m) }))}
+                    >
+                      {lbl}
+                    </button>
+                  ))}
+                </div>
+              </div>
+              <div className="field">
+                <label>New Expiry Date</label>
+                <input type="date" className="mono" value={renewModal.valid_until} onChange={(e) => setRenewModal((p) => ({ ...p, valid_until: e.target.value }))} required />
+              </div>
+              <div className="prop-box" style={{ marginBottom: 12, fontSize: 12.5 }}>
+                Estimated Renewal ({renewModal.tenant.license.device_limit} devices × {formatInr(planObj?.price_monthly_inr || 0)}/mo × {renewModal.months} mo):{' '}
+                <strong className="mono">{formatInr(estTotal)}</strong>
+              </div>
+              <div className="field">
+                <label>Invoice / PO Note (Optional)</label>
+                <input value={renewModal.note} onChange={(e) => setRenewModal((p) => ({ ...p, note: e.target.value }))} placeholder="e.g. INV-2026-1042 Paid via NEFT" />
+              </div>
+              <label style={{ display: 'inline-flex', alignItems: 'center', gap: 7, fontSize: 12.5, marginBottom: 14 }}>
+                <input type="checkbox" checked={renewModal.activate} onChange={(e) => setRenewModal((p) => ({ ...p, activate: e.target.checked }))} />
+                Set tenant status to Active immediately
+              </label>
+              <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 8 }}>
+                <button type="button" className="btn-secondary" onClick={() => setRenewModal(null)}>Cancel</button>
+                <button type="submit" className="btn-primary">Confirm Renewal</button>
+              </div>
+            </form>
+          </div>
+        );
+      })()}
+
+      {/* ACTIVATE / DEACTIVATE CONFIRM MODAL */}
+      {statusConfirm && (
+        <div className="modal-backdrop" onClick={() => setStatusConfirm(null)}>
+          <form className="modal-card" style={{ maxWidth: 440 }} onSubmit={confirmStatusChange} onClick={(e) => e.stopPropagation()}>
+            <h3 style={{ marginTop: 0 }}>
+              {statusConfirm.targetStatus === 'Suspended' ? 'Deactivate Tenant?' : 'Activate Tenant?'}
+            </h3>
+            <p style={{ fontSize: 13, color: 'var(--ink-secondary)', lineHeight: 1.55 }}>
+              {statusConfirm.targetStatus === 'Suspended'
+                ? `Deactivating "${statusConfirm.tenant.name}" will immediately pause customer logins and new agent enrollments. No tenant data or devices will be deleted — you can reactivate anytime.`
+                : `Reactivating "${statusConfirm.tenant.name}" will restore customer console sign-in and agent enrollment immediately.`}
+            </p>
+            <div className="field">
+              <label>Audit Reason (Optional)</label>
+              <input value={statusConfirm.reason} onChange={(e) => setStatusConfirm((p) => ({ ...p, reason: e.target.value }))} placeholder="e.g. Payment pending / Maintenance / Renewed" />
+            </div>
+            <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 8 }}>
+              <button type="button" className="btn-secondary" onClick={() => setStatusConfirm(null)}>Cancel</button>
+              <button type="submit" className={statusConfirm.targetStatus === 'Suspended' ? 'btn-danger-soft' : 'btn-primary'}>
+                {statusConfirm.targetStatus === 'Suspended' ? 'Deactivate Tenant' : 'Activate Tenant'}
+              </button>
+            </div>
+          </form>
         </div>
       )}
     </div>

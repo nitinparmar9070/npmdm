@@ -218,6 +218,112 @@ export function createAdminApp() {
     });
   });
 
+  app.patch('/api/admin/tenants/:id', requireAuth, requireAdmin, (req, res) => {
+    const tenant = db.prepare('SELECT * FROM tenants WHERE id = ?').get(req.params.id);
+    if (!tenant) return res.status(404).json({ error: 'Tenant not found.' });
+    const {
+      name,
+      industry,
+      region,
+      primary_admin_name,
+      primary_admin_email,
+    } = req.body || {};
+
+    const nextName = name !== undefined ? String(name).trim() : tenant.name;
+    const nextIndustry = industry !== undefined ? String(industry).trim() : tenant.industry;
+    const nextRegion = region !== undefined ? String(region).trim() : tenant.region;
+    const nextAdminName = primary_admin_name !== undefined ? String(primary_admin_name).trim() : tenant.primary_admin_name;
+    const nextAdminEmail = primary_admin_email !== undefined ? String(primary_admin_email).trim() : tenant.primary_admin_email;
+
+    if (!nextName || !nextAdminEmail) {
+      return res.status(400).json({ error: 'Organization name and primary admin email are required.' });
+    }
+
+    if (nextAdminEmail.toLowerCase() !== tenant.primary_admin_email.toLowerCase()) {
+      const clash = db.prepare('SELECT id FROM users WHERE LOWER(email) = LOWER(?) AND tenant_id != ?').get(nextAdminEmail, tenant.id);
+      if (clash) return res.status(409).json({ error: `Email "${nextAdminEmail}" is already used by another account.` });
+      db.prepare("UPDATE users SET email = ?, name = ? WHERE tenant_id = ? AND scope = 'customer' AND LOWER(email) = LOWER(?)")
+        .run(nextAdminEmail, nextAdminName, tenant.id, tenant.primary_admin_email);
+    } else if (nextAdminName !== tenant.primary_admin_name) {
+      db.prepare("UPDATE users SET name = ? WHERE tenant_id = ? AND scope = 'customer' AND LOWER(email) = LOWER(?)")
+        .run(nextAdminName, tenant.id, tenant.primary_admin_email);
+    }
+
+    db.prepare('UPDATE tenants SET name = ?, industry = ?, region = ?, primary_admin_name = ?, primary_admin_email = ? WHERE id = ?')
+      .run(nextName, nextIndustry, nextRegion, nextAdminName, nextAdminEmail, tenant.id);
+
+    db.prepare('INSERT INTO activity_logs (tenant_id, device_id, actor, event_type, severity, message, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)')
+      .run(tenant.id, null, req.user.name, 'TENANT_EDITED', 'info', `Updated tenant profile for "${nextName}" (${nextIndustry}, ${nextRegion}).`, nowTs());
+
+    res.json({ tenant: enrichTenant(db.prepare('SELECT * FROM tenants WHERE id = ?').get(tenant.id), req.get('host') || '') });
+  });
+
+  app.post('/api/admin/tenants/:id/status', requireAuth, requireAdmin, (req, res) => {
+    const tenant = db.prepare('SELECT * FROM tenants WHERE id = ?').get(req.params.id);
+    if (!tenant) return res.status(404).json({ error: 'Tenant not found.' });
+    const { status, reason = '' } = req.body || {};
+    const nextStatus = status === 'Active' || status === 'Trial' || status === 'Suspended'
+      ? status
+      : (tenant.status === 'Suspended' ? 'Active' : 'Suspended');
+
+    db.prepare('UPDATE tenants SET status = ? WHERE id = ?').run(nextStatus, tenant.id);
+    const ts = nowTs();
+    const isDeact = nextStatus === 'Suspended';
+    db.prepare('INSERT INTO activity_logs (tenant_id, device_id, actor, event_type, severity, message, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)')
+      .run(
+        tenant.id,
+        null,
+        req.user.name,
+        isDeact ? 'TENANT_DEACTIVATED' : 'TENANT_ACTIVATED',
+        isDeact ? 'warning' : 'success',
+        `${isDeact ? 'Deactivated (Suspended)' : 'Activated'} tenant "${tenant.name}"${reason ? ` — ${reason}` : ''}.`,
+        ts
+      );
+
+    res.json({ tenant: enrichTenant(db.prepare('SELECT * FROM tenants WHERE id = ?').get(tenant.id), req.get('host') || '') });
+  });
+
+  app.post('/api/admin/tenants/:id/renew', requireAuth, requireAdmin, (req, res) => {
+    const tenant = db.prepare('SELECT * FROM tenants WHERE id = ?').get(req.params.id);
+    if (!tenant) return res.status(404).json({ error: 'Tenant not found.' });
+    const lic = db.prepare('SELECT * FROM tenant_licenses WHERE tenant_id = ?').get(tenant.id);
+    const plan = db.prepare('SELECT * FROM plans WHERE id = ?').get(tenant.plan_id);
+
+    const { months = 12, valid_until = '', activate = true, note = '' } = req.body || {};
+    const todayStr = new Date().toISOString().slice(0, 10);
+    let nextExpiry = '';
+
+    if (valid_until && /^\d{4}-\d{2}-\d{2}$/.test(String(valid_until).trim())) {
+      nextExpiry = String(valid_until).trim();
+    } else {
+      const addM = Math.max(1, Number(months) || 12);
+      const baseStr = (lic?.valid_until && lic.valid_until > todayStr) ? lic.valid_until : todayStr;
+      const d = new Date(`${baseStr}T00:00:00Z`);
+      d.setUTCMonth(d.getUTCMonth() + addM);
+      nextExpiry = d.toISOString().slice(0, 10);
+    }
+
+    const ts = nowTs();
+    db.prepare('UPDATE tenant_licenses SET valid_until = ? WHERE tenant_id = ?').run(nextExpiry, tenant.id);
+    if (activate && tenant.status !== 'Active') {
+      db.prepare("UPDATE tenants SET status = 'Active' WHERE id = ?").run(tenant.id);
+    }
+
+    const inrPerMo = (lic?.device_limit || 0) * (plan?.price_monthly_inr || 0);
+    const estMonths = Math.max(1, Number(months) || 12);
+    const auditNote = note?.trim() || `Renewed through ${nextExpiry}${estMonths ? ` (+${estMonths} mo)` : ''} • Est. ₹${(inrPerMo * estMonths).toLocaleString('en-IN')}`;
+    db.prepare('INSERT INTO license_ledger (tenant_id, license_type, delta_qty, new_limit, assigned_by, note, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)')
+      .run(tenant.id, 'Renewal', 0, lic?.device_limit || 0, req.user.name, auditNote, ts);
+    db.prepare('INSERT INTO activity_logs (tenant_id, device_id, actor, event_type, severity, message, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)')
+      .run(tenant.id, null, req.user.name, 'TENANT_RENEWED', 'success', `Renewed "${tenant.name}" until ${nextExpiry}. ${auditNote}`, ts);
+
+    res.json({
+      ok: true,
+      valid_until: nextExpiry,
+      tenant: enrichTenant(db.prepare('SELECT * FROM tenants WHERE id = ?').get(tenant.id), req.get('host') || ''),
+    });
+  });
+
   app.post('/api/admin/tenants/:id/reset-password', requireAuth, requireAdmin, (req, res) => {
     const tenant = db.prepare('SELECT * FROM tenants WHERE id = ?').get(req.params.id);
     if (!tenant) return res.status(404).json({ error: 'Tenant not found.' });
