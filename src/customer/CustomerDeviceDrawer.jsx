@@ -81,6 +81,7 @@ export function CustomerDeviceDrawer({ detail, initialTab = 'overview', onClose,
               <span className={`badge ${device.mdm_channel_ok ? 'badge-blue' : 'badge-rose'}`}>
                 {device.mdm_channel_ok ? 'OS MDM Healthy' : 'OS MDM Broken'}
               </span>
+              {device.os_login_enabled === 1 && <span className="badge badge-green">OS Login Ready</span>}
               {device.kiosk_locked === 1 && <span className="badge badge-amber">Kiosk Locked</span>}
               {device.lost_mode === 1 && <span className="badge badge-rose">Lost Mode</span>}
             </div>
@@ -162,6 +163,7 @@ export function CustomerDeviceDrawer({ detail, initialTab = 'overview', onClose,
 
               <div className="prop-grid">
                 <div className="prop-box"><div className="prop-label">Enrollment Mode</div><div className="prop-val">{device.enrollment_mode}</div></div>
+                <div className="prop-box"><div className="prop-label">OS Login (npIDP)</div><div className="prop-val">{device.os_login_enabled === 1 ? `Ready (${device.user_email})` : 'Not Enabled'}</div></div>
                 <div className="prop-box"><div className="prop-label">Active MDM GUID</div><div className="prop-val mono">{device.mdm_enrollment_guid || 'None'}</div></div>
                 <div className="prop-box"><div className="prop-label">OS Version</div><div className="prop-val">{device.os_version}</div></div>
                 <div className="prop-box"><div className="prop-label">Model / Serial</div><div className="prop-val">{device.model} (<span className="mono">{device.serial_number}</span>)</div></div>

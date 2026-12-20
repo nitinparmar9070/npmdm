@@ -61,6 +61,8 @@ export function EnrollmentView({ tenant, groups = [], onEnrolled }) {
   const [selectedGroupName, setSelectedGroupName] = useState(groups[0]?.name || 'All Endpoints');
   const [cliNameMode, setCliNameMode] = useState('Hostname');
   const [cliDual, setCliDual] = useState(true);
+  const [cliEmail, setCliEmail] = useState('');
+  const [cliOsLogin, setCliOsLogin] = useState(true);
 
   // Zero-touch IP discovery state
   const [ipRange, setIpRange] = useState('192.168.1.1-192.168.1.25');
@@ -101,10 +103,13 @@ export function EnrollmentView({ tenant, groups = [], onEnrolled }) {
   const qrPayloadJson = JSON.stringify(
     {
       product: 'npsuremdm',
+      version: '5.2',
       account_id: accountId,
       enrollment_token: activeRule.enrollment_token || token,
       server_url: serverUrl,
       target_group: activeRule.target_group || selectedGroupName,
+      default_user_email: cliEmail.trim().toLowerCase(),
+      os_login_enabled: cliOsLogin,
     },
     null,
     2
@@ -198,7 +203,10 @@ export function EnrollmentView({ tenant, groups = [], onEnrolled }) {
     return !q || r.name.toLowerCase().includes(q) || r.platform.toLowerCase().includes(q) || r.target_group.toLowerCase().includes(q);
   });
 
-  const cliSilentCmd = `npsuremdm-agent-${slug}.exe /silent /account ${accountId} /group "${selectedGroupName}" /dual ${cliDual ? '1' : '0'}${cliNameMode === 'Serial Number' ? ' /name %SERIAL%' : ''}`;
+  const winQuery = (grp) =>
+    `?group=${encodeURIComponent(grp)}&dual=${cliDual ? '1' : '0'}&nameMode=${encodeURIComponent(cliNameMode)}&email=${encodeURIComponent(cliEmail.trim())}&osLogin=${cliOsLogin ? '1' : '0'}`;
+
+  const cliSilentCmd = `npsuremdm-agent-${slug}.exe /silent /account ${accountId} /group "${selectedGroupName}" /dual ${cliDual ? '1' : '0'}${cliEmail.trim() ? ` /email "${cliEmail.trim()}"` : ''} /oslogin ${cliOsLogin ? '1' : '0'}${cliNameMode === 'Serial Number' ? ' /name %SERIAL%' : ''}`;
 
   return (
     <div className="uem-sub-split">
@@ -257,24 +265,24 @@ export function EnrollmentView({ tenant, groups = [], onEnrolled }) {
                 <div style={{ fontWeight: 700, fontSize: 14, marginBottom: 10, color: '#0F172A' }}>Enrollment Instructions</div>
                 <ol style={{ margin: 0, paddingLeft: 18, fontSize: 13, color: '#334155', lineHeight: 1.8 }}>
                   <li>
-                    Download the <strong>npsuremdm Windows Agent v5.1 (.exe)</strong> directly:{' '}
+                    Download the <strong>npsuremdm Windows Agent v5.2 (.exe)</strong> directly:{' '}
                     <button
                       className="btn-link-teal"
                       disabled={Boolean(dlBusy)}
-                      onClick={() => downloadPkg('windows-exe', `npsuremdm-agent-${slug}.exe`, `?group=${encodeURIComponent(activeRule.target_group)}&dual=${cliDual ? '1' : '0'}&nameMode=${encodeURIComponent(cliNameMode)}`)}
+                      onClick={() => downloadPkg('windows-exe', `npsuremdm-agent-${slug}.exe`, winQuery(activeRule.target_group))}
                     >
                       {dlBusy === 'windows-exe' ? 'Building...' : 'Download .exe here'}
                     </button>
                   </li>
                   <li>
-                    Double-click the installer on your laptop to open the <strong>npsuremdm Agent v5.1</strong> setup window (SmartScreen: <em>More info → Run anyway</em>).
+                    Double-click the installer on your laptop to open the <strong>npsuremdm Agent v5.2</strong> setup window (SmartScreen: <em>More info → Run anyway</em>).
                   </li>
                   <li>
-                    Choose <strong>Enroll with Account ID</strong> (<span className="mono" style={{ fontWeight: 700 }}>{accountId}</span>) or <strong>Enroll with QR / Config</strong> using{' '}
-                    <button className="btn-link-teal" onClick={() => downloadPkg('windows-config', `npsuremdm-enroll-${slug}.json`, `?group=${encodeURIComponent(activeRule.target_group)}`)}>
+                    Enter the employee&apos;s <strong>User Email</strong> (for registration &amp; <strong>OS Login / npIDP</strong> binding) or load{' '}
+                    <button className="btn-link-teal" onClick={() => downloadPkg('windows-config', `npsuremdm-enroll-${slug}.json`, winQuery(activeRule.target_group))}>
                       enroll config (.json)
                     </button>
-                    , click <strong>Validate Config</strong>, then <strong>Register &amp; Install Agent</strong>.
+                    , then click <strong>Register &amp; Install Agent</strong>.
                   </li>
                 </ol>
                 <div className="prop-box" style={{ marginTop: 12, fontSize: 11.5, display: 'flex', gap: 18, flexWrap: 'wrap' }}>
@@ -345,7 +353,7 @@ export function EnrollmentView({ tenant, groups = [], onEnrolled }) {
             <div className="panel">
               <div className="panel-head">
                 <span className="panel-title">
-                  <Laptop size={16} color="var(--brand)" /> Option A: Interactive Windows Agent v5.1 (.exe Setup &amp; Status App)
+                  <Laptop size={16} color="var(--brand)" /> Option A: Interactive Windows Agent v5.2 (.exe Setup &amp; OS Login Binding)
                 </span>
                 <span className="badge badge-green">Recommended for Laptop Install</span>
               </div>
@@ -353,8 +361,21 @@ export function EnrollmentView({ tenant, groups = [], onEnrolled }) {
               <div className="two-col">
                 <div style={{ display: 'grid', gap: 10 }}>
                   <p style={{ margin: 0, fontSize: 13, color: 'var(--ink-muted)', lineHeight: 1.6 }}>
-                    Native Windows Forms desktop app (<span className="mono">npsuremdm-agent-{slug}.exe</span>). Includes dedicated <strong>Account ID</strong> and <strong>QR / JSON Config</strong> tabs, pre-enrollment <strong>Validate Config</strong> step, <strong>Check-In Now</strong> status control, Desktop shortcut, and auto-heartbeat startup persistence (<span className="mono">HKLM</span> → <span className="mono">HKCU</span> fallback).
+                    Native Windows Forms desktop app (<span className="mono">npsuremdm-agent-{slug}.exe</span>). Runs enrollment asynchronously over <strong>HTTPS</strong> (no UI freeze), binds each laptop to the user&apos;s <strong>work email</strong>, auto-syncs the user into <strong>npIDP Directory</strong> for OS Login readiness, and maintains auto-heartbeat startup persistence (<span className="mono">HKLM</span> → <span className="mono">HKCU</span>).
                   </p>
+                  <div style={{ display: 'flex', gap: 12, alignItems: 'center', flexWrap: 'wrap' }}>
+                    <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6, flex: '1 1 240px' }}>
+                      <label className="field-lbl" style={{ margin: 0, whiteSpace: 'nowrap' }}>User Email:</label>
+                      <input
+                        className="input-ctrl"
+                        style={{ height: 32, minWidth: 190 }}
+                        type="email"
+                        placeholder="optional pre-fill e.g. user@company.com"
+                        value={cliEmail}
+                        onChange={(e) => setCliEmail(e.target.value)}
+                      />
+                    </span>
+                  </div>
                   <div style={{ display: 'flex', gap: 12, alignItems: 'center', flexWrap: 'wrap' }}>
                     <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
                       <label className="field-lbl" style={{ margin: 0, whiteSpace: 'nowrap' }}>Target Group:</label>
@@ -371,6 +392,10 @@ export function EnrollmentView({ tenant, groups = [], onEnrolled }) {
                       </select>
                     </span>
                   </div>
+                  <label style={{ display: 'inline-flex', alignItems: 'center', gap: 7, fontSize: 12.5, fontWeight: 600 }}>
+                    <input type="checkbox" checked={cliOsLogin} onChange={(e) => setCliOsLogin(e.target.checked)} />
+                    Enable OS Login Binding (npIDP user sign-in ready &amp; directory sync)
+                  </label>
                   <label style={{ display: 'inline-flex', alignItems: 'center', gap: 7, fontSize: 12.5 }}>
                     <input type="checkbox" checked={cliDual} onChange={(e) => setCliDual(e.target.checked)} />
                     Enable Windows Dual Enrollment (Agent + OS MDM Channel) by default
@@ -379,13 +404,13 @@ export function EnrollmentView({ tenant, groups = [], onEnrolled }) {
                     <button
                       className="btn-cobalt"
                       disabled={Boolean(dlBusy)}
-                      onClick={() => downloadPkg('windows-exe', `npsuremdm-agent-${slug}.exe`, `?group=${encodeURIComponent(selectedGroupName)}&dual=${cliDual ? '1' : '0'}&nameMode=${encodeURIComponent(cliNameMode)}`)}
+                      onClick={() => downloadPkg('windows-exe', `npsuremdm-agent-${slug}.exe`, winQuery(selectedGroupName))}
                     >
-                      <Download size={14} /> {dlBusy === 'windows-exe' ? 'Compiling v5.1 .exe...' : `Download npsuremdm-agent-${slug}.exe`}
+                      <Download size={14} /> {dlBusy === 'windows-exe' ? 'Compiling v5.2 .exe...' : `Download npsuremdm-agent-${slug}.exe`}
                     </button>
                     <button
                       className="btn-secondary"
-                      onClick={() => downloadPkg('windows-config', `npsuremdm-enroll-${slug}.json`, `?group=${encodeURIComponent(selectedGroupName)}`)}
+                      onClick={() => downloadPkg('windows-config', `npsuremdm-enroll-${slug}.json`, winQuery(selectedGroupName))}
                     >
                       <Download size={14} /> Download QR / JSON Config
                     </button>

@@ -104,8 +104,66 @@ function parseIpRange(input) {
   return [];
 }
 
+function resolvePublicServerUrl(req) {
+  const host = String(req.get('host') || '').trim();
+  const forwardedProto = String(req.headers['x-forwarded-proto'] || '').split(',')[0].trim().toLowerCase();
+  const hostNoPort = host.split(':')[0].toLowerCase();
+  const baseDomain = getBaseDomain();
+  const isCloudHost = hostNoPort.endsWith('.sslip.io') || hostNoPort.endsWith(`.${baseDomain}`) || hostNoPort === baseDomain;
+  const proto = (process.env.PORTAL_SCHEME === 'https' && isCloudHost) || forwardedProto === 'https' || isCloudHost
+    ? 'https'
+    : (req.protocol || 'http');
+  return `${proto}://${host}`;
+}
+
+function friendlyNameFromEmail(email, fallback) {
+  const clean = String(email || '').trim();
+  if (!clean.includes('@')) return fallback;
+  const local = clean.split('@')[0].replace(/[._-]+/g, ' ').trim();
+  if (!local) return fallback;
+  return local.split(/\s+/).map((p) => p.charAt(0).toUpperCase() + p.slice(1)).join(' ');
+}
+
+function syncEnrolledUserToIdp({ tenantId, email, displayName, osLoginFlag, ts }) {
+  if (!email || !email.includes('@')) return false;
+  const domain = email.split('@')[1].toLowerCase();
+  const existingDom = db.prepare('SELECT id FROM idp_domains WHERE tenant_id = ? AND LOWER(domain) = LOWER(?)').get(tenantId, domain);
+  if (!existingDom) {
+    db.prepare('INSERT INTO idp_domains (tenant_id, domain, status, users_count, os_login_enabled) VALUES (?, ?, ?, ?, ?)')
+      .run(tenantId, domain, 'Pending Verification', 0, osLoginFlag ? 1 : 0);
+  } else if (osLoginFlag) {
+    db.prepare('UPDATE idp_domains SET os_login_enabled = 1 WHERE id = ?').run(existingDom.id);
+  }
+
+  const existingUser = db.prepare('SELECT * FROM idp_users WHERE tenant_id = ? AND LOWER(username) = LOWER(?)').get(tenantId, email);
+  if (existingUser) {
+    const nextStatus = osLoginFlag && (existingUser.onboarding_status === 'Invite Sent' || existingUser.onboarding_status === 'Device Enrolled')
+      ? 'OS Login Bound'
+      : existingUser.onboarding_status;
+    db.prepare("UPDATE idp_users SET onboarding_status = ?, account_status = 'Enabled' WHERE id = ?")
+      .run(nextStatus, existingUser.id);
+    return true;
+  }
+
+  const lic = db.prepare('SELECT idp_limit FROM tenant_licenses WHERE tenant_id = ?').get(tenantId);
+  const usedLicensed = db.prepare('SELECT COUNT(*) AS c FROM idp_users WHERE tenant_id = ? AND licensed = 1').get(tenantId).c;
+  const canLicense = lic ? usedLicensed < lic.idp_limit : true;
+  const parts = String(displayName || friendlyNameFromEmail(email, 'Endpoint User')).trim().split(/\s+/);
+  const firstName = parts[0] || 'User';
+  const lastName = parts.slice(1).join(' ') || '';
+
+  db.prepare('INSERT INTO idp_users (id, tenant_id, domain, username, first_name, last_name, user_code, phone, onboarding_status, passkey_status, account_status, mfa_enabled, licensed, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)')
+    .run(`iu-${crypto.randomBytes(3).toString('hex')}`, tenantId, domain, email.toLowerCase(), firstName, lastName, '-', '-', osLoginFlag ? 'OS Login Bound' : 'Device Enrolled', 'Not Registered', 'Enabled', 0, canLicense ? 1 : 0, ts);
+  db.prepare('UPDATE idp_domains SET users_count = users_count + 1 WHERE tenant_id = ? AND LOWER(domain) = LOWER(?)').run(tenantId, domain);
+  if (canLicense) {
+    db.prepare('UPDATE tenant_licenses SET idp_used = (SELECT COUNT(*) FROM idp_users WHERE tenant_id = ? AND licensed = 1) WHERE tenant_id = ?').run(tenantId, tenantId);
+  }
+  return true;
+}
+
 export function createCustomerApp() {
   const app = express();
+  app.set('trust proxy', 1);
   app.use(express.json({ limit: '2mb' }));
 
   app.get('/api/health', (_req, res) => {
@@ -226,7 +284,7 @@ export function createCustomerApp() {
   // ================= REAL AGENT PACKAGES (.EXE / .DEB / .MOBILECONFIG / PROBE) =================
   app.get('/api/customer/enroll/download/:pkg', requireAuth, requireCustomer, async (req, res) => {
     const tenant = db.prepare('SELECT * FROM tenants WHERE id = ?').get(req.user.tenant_id);
-    const serverUrl = `${req.protocol}://${req.get('host')}`;
+    const serverUrl = resolvePublicServerUrl(req);
     const pkg = req.params.pkg.toLowerCase();
 
     try {
@@ -234,6 +292,8 @@ export function createCustomerApp() {
         const grp = String(req.query.group || '').trim();
         const dual = req.query.dual === '0' ? false : true;
         const nameMode = ['Hostname', 'Serial Number', 'Custom Name'].includes(req.query.nameMode) ? req.query.nameMode : 'Hostname';
+        const defaultEmail = String(req.query.email || '').trim().toLowerCase();
+        const defaultOsLogin = req.query.osLogin === '0' ? false : true;
         const exePath = await buildWindowsAgentExe({
           slug: tenant.slug,
           tenantName: tenant.name,
@@ -242,6 +302,8 @@ export function createCustomerApp() {
           defaultGroup: grp || 'All Endpoints',
           defaultDual: dual,
           defaultNameMode: nameMode,
+          defaultEmail,
+          defaultOsLogin,
           serverUrl,
         });
         res.setHeader('Content-Disposition', `attachment; filename="npsuremdm-agent-${tenant.slug}.exe"`);
@@ -251,6 +313,8 @@ export function createCustomerApp() {
 
       if (pkg === 'windows-config') {
         const grp = String(req.query.group || 'All Endpoints').trim();
+        const defaultEmail = String(req.query.email || '').trim().toLowerCase();
+        const defaultOsLogin = req.query.osLogin === '0' ? false : true;
         const lanIp = getServerLanIp();
         let lanUrl = '';
         try {
@@ -259,7 +323,7 @@ export function createCustomerApp() {
         } catch {}
         const cfg = {
           product: 'npsuremdm-windows-agent',
-          version: '5.1',
+          version: '5.2',
           tenant_name: tenant.name,
           slug: tenant.slug,
           account_id: tenant.account_id || tenant.enrollment_token,
@@ -267,6 +331,8 @@ export function createCustomerApp() {
           server_url: serverUrl,
           lan_url: lanUrl,
           target_group: grp,
+          default_user_email: defaultEmail,
+          os_login_enabled: defaultOsLogin,
           management_type: 'WINDOWS DUAL ENROLLMENT',
         };
         res.setHeader('Content-Disposition', `attachment; filename="npsuremdm-enroll-${tenant.slug}.json"`);
@@ -366,7 +432,7 @@ curl -fsSL -X POST "$SERVER_URL/api/agent/enroll" -H "Content-Type: application/
     }
   });
 
-  // Real Agent Check-In / Enrollment API (accepts enrollment_token OR account_id)
+  // Real Agent Check-In / Enrollment API (accepts enrollment_token OR account_id + User Email / OS Login binding)
   app.post('/api/agent/enroll', (req, res) => {
     const {
       enrollment_token,
@@ -375,6 +441,9 @@ curl -fsSL -X POST "$SERVER_URL/api/agent/enroll" -H "Content-Type: application/
       hostname,
       display_name,
       user_email,
+      os_login_enabled,
+      enrolled_via,
+      agent_version = '5.2.0',
       platform = 'Windows',
       os_version = 'Windows 11 Pro (26100)',
       model = 'Enterprise Endpoint',
@@ -394,15 +463,60 @@ curl -fsSL -X POST "$SERVER_URL/api/agent/enroll" -H "Content-Type: application/
     if (!tenant) return res.status(401).json({ error: 'Invalid Account ID or enrollment token.' });
     if (tenant.status === 'Suspended') return res.status(403).json({ error: 'Tenant subscription suspended.' });
 
+    const rawEmail = String(user_email || '').trim().toLowerCase();
+    const hasRealEmail = /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(rawEmail) && !rawEmail.endsWith('.local');
+    const osLoginSpecified = os_login_enabled !== undefined && os_login_enabled !== null && os_login_enabled !== '';
+    const osLoginFlag = os_login_enabled === true || os_login_enabled === 1 || os_login_enabled === '1' || os_login_enabled === 'true' ? 1 : 0;
+    if (osLoginFlag && !hasRealEmail) {
+      return res.status(400).json({ error: 'Enter a valid work email (e.g. name@company.com) to enable OS Login (npIDP) binding.' });
+    }
+
+    const resolvedEmail = hasRealEmail ? rawEmail : (rawEmail || `user@${tenant.slug}.local`);
+    const resolvedDisplayName = String(display_name || '').trim() || (hasRealEmail ? friendlyNameFromEmail(rawEmail, hostname.trim()) : hostname.trim());
+    const resolvedVia = String(enrolled_via || (hasRealEmail ? (osLoginFlag ? 'email+oslogin' : 'email') : 'account-id'));
+    const publicIp = String(req.headers['x-forwarded-for'] || req.ip || 'Cloud-HTTPS').split(',')[0].trim();
+
     const lic = db.prepare('SELECT * FROM tenant_licenses WHERE tenant_id = ?').get(tenant.id);
     const existing = db.prepare('SELECT * FROM devices WHERE tenant_id = ? AND UPPER(hostname) = UPPER(?)').get(tenant.id, hostname.trim());
     const used = db.prepare('SELECT COUNT(*) AS c FROM devices WHERE tenant_id = ?').get(tenant.id).c;
     const ts = nowTs();
 
     if (existing) {
-      db.prepare('UPDATE devices SET agent_online = 1, last_seen = ?, local_ip = ?, os_version = ? WHERE id = ?')
-        .run(ts, local_ip, os_version, existing.id);
-      return res.json({ ok: true, device_id: existing.id, hostname: existing.hostname, updated: true, used, limit: lic.device_limit });
+      const nextEmail = hasRealEmail ? resolvedEmail : existing.user_email;
+      const nextDisplay = hasRealEmail ? resolvedDisplayName : existing.display_name;
+      const nextOsLogin = (hasRealEmail || osLoginSpecified) ? osLoginFlag : (existing.os_login_enabled || 0);
+      const nextVia = hasRealEmail ? resolvedVia : (existing.enrolled_via || 'account-id');
+      let idpSynced = false;
+      if (hasRealEmail) {
+        idpSynced = syncEnrolledUserToIdp({ tenantId: tenant.id, email: nextEmail, displayName: nextDisplay, osLoginFlag: Boolean(nextOsLogin), ts });
+      }
+      const nextTags = (() => {
+        try {
+          const arr = JSON.parse(existing.tags || '[]');
+          const s = new Set(Array.isArray(arr) ? arr : []);
+          s.add(enrollment_mode);
+          if (nextOsLogin) s.add('OS-Login');
+          return JSON.stringify(Array.from(s));
+        } catch {
+          return JSON.stringify(nextOsLogin ? [enrollment_mode, 'OS-Login'] : [enrollment_mode]);
+        }
+      })();
+
+      db.prepare('UPDATE devices SET agent_online = 1, last_seen = ?, local_ip = ?, public_ip = ?, os_version = ?, user_email = ?, display_name = ?, os_login_enabled = ?, enrolled_via = ?, agent_version = ?, tags = ? WHERE id = ?')
+        .run(ts, local_ip, publicIp, os_version, nextEmail, nextDisplay, nextOsLogin, nextVia, String(agent_version || '5.2.0'), nextTags, existing.id);
+      return res.json({
+        ok: true,
+        device_id: existing.id,
+        hostname: existing.hostname,
+        tenant_slug: tenant.slug,
+        tenant_name: tenant.name,
+        user_email: nextEmail,
+        os_login_enabled: nextOsLogin,
+        idp_synced: idpSynced,
+        updated: true,
+        used,
+        limit: lic.device_limit,
+      });
     }
 
     if (used >= (lic?.device_limit ?? 0)) {
@@ -422,6 +536,11 @@ curl -fsSL -X POST "$SERVER_URL/api/agent/enroll" -H "Content-Type: application/
     const mdmOk = enrollment_mode === 'Agent-Only' ? 0 : 1;
     const guid = mdm_enrollment_guid || (mdmOk ? crypto.randomUUID().toUpperCase() : null);
 
+    let idpSynced = false;
+    if (hasRealEmail) {
+      idpSynced = syncEnrolledUserToIdp({ tenantId: tenant.id, email: resolvedEmail, displayName: resolvedDisplayName, osLoginFlag: Boolean(osLoginFlag), ts });
+    }
+
     db.prepare(`
       INSERT INTO devices (
         id, tenant_id, group_id, display_name, user_email, hostname, platform, os_version, model,
@@ -429,23 +548,35 @@ curl -fsSL -X POST "$SERVER_URL/api/agent/enroll" -H "Content-Type: application/
         mdm_enrollment_guid, orphaned_guid_count, compliance_state, cpu_pct, ram_used_gb,
         ram_total_gb, disk_free_gb, disk_total_gb, battery_pct, public_ip, local_ip,
         wifi_ssid, encryption_on, defender_on, kiosk_locked, lost_mode, location_label,
-        last_seen, enrolled_at, installed_profile, tags
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        last_seen, enrolled_at, installed_profile, tags, os_login_enabled, enrolled_via
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     `).run(
-      id, tenant.id, targetGrp, (display_name || hostname).trim(), (user_email || `user@${tenant.slug}.local`).trim(),
-      hostname.trim().toUpperCase(), platform, os_version, model, serial, '3.1.0', enrollment_mode, 1, mdmOk,
+      id, tenant.id, targetGrp, resolvedDisplayName, resolvedEmail,
+      hostname.trim().toUpperCase(), platform, os_version, model, serial, String(agent_version || '5.2.0'), enrollment_mode, 1, mdmOk,
       guid, Number(orphaned_guid_count) || 0, mdmOk && !orphaned_guid_count ? 'Compliant' : 'Warning', 15, 7.1, 16, 320, 512, 95,
-      '202.149.217.118', local_ip, 'Corporate-LAN', mdmOk, 1, 0, 0, 'Agent Auto-Enrolled', ts, ts,
-      mdmOk ? 'Baseline-ZeroTrust' : 'Agent-Only', JSON.stringify([enrollment_mode])
+      publicIp, local_ip, 'Corporate-LAN', mdmOk, 1, 0, 0, 'Agent Auto-Enrolled', ts, ts,
+      mdmOk ? 'Baseline-ZeroTrust' : 'Agent-Only', JSON.stringify(osLoginFlag ? [enrollment_mode, 'OS-Login'] : [enrollment_mode]),
+      osLoginFlag, resolvedVia
     );
 
     db.prepare('INSERT INTO activity_logs (tenant_id, device_id, actor, event_type, severity, message, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)')
-      .run(tenant.id, id, 'Agent Enroll Service', 'AGENT_ENROLLED', 'success', `Enrolled ${hostname.trim().toUpperCase()} (${local_ip}) — ${used + 1}/${lic.device_limit} licenses used.`, ts);
+      .run(tenant.id, id, 'Agent Enroll Service', 'AGENT_ENROLLED', 'success', `Enrolled ${hostname.trim().toUpperCase()} for ${resolvedEmail}${osLoginFlag ? ' (OS Login Bound)' : ''} — ${used + 1}/${lic.device_limit} licenses used.`, ts);
     db.prepare('UPDATE enrollment_rules SET devices_enrolled = devices_enrolled + 1 WHERE tenant_id = ? AND platform = ? AND is_default = 1').run(tenant.id, platform);
     db.prepare('INSERT INTO inbox_messages (id, tenant_id, sender, subject, body, category, is_read, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)')
-      .run(`ib-${crypto.randomBytes(3).toString('hex')}`, tenant.id, 'Enrollment Service', `Device Enrolled: ${hostname.trim().toUpperCase()}`, `${hostname.trim().toUpperCase()} (${model}, ${os_version}, IP ${local_ip}) enrolled via ${enrollment_mode}.`, 'Enrollment', 0, ts);
+      .run(`ib-${crypto.randomBytes(3).toString('hex')}`, tenant.id, 'Enrollment Service', `Device Enrolled: ${hostname.trim().toUpperCase()}`, `${hostname.trim().toUpperCase()} registered to ${resolvedEmail}${osLoginFlag ? ' with npIDP OS Login enabled' : ''} (${model}, ${os_version}, IP ${local_ip}).`, 'Enrollment', 0, ts);
 
-    res.status(201).json({ ok: true, device_id: id, hostname: hostname.trim().toUpperCase(), used: used + 1, limit: lic.device_limit });
+    res.status(201).json({
+      ok: true,
+      device_id: id,
+      hostname: hostname.trim().toUpperCase(),
+      tenant_slug: tenant.slug,
+      tenant_name: tenant.name,
+      user_email: resolvedEmail,
+      os_login_enabled: osLoginFlag,
+      idp_synced: idpSynced,
+      used: used + 1,
+      limit: lic.device_limit,
+    });
   });
 
   // ================= IP-BASED ZERO-TOUCH NETWORK SCAN & DEPLOY =================

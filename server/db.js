@@ -270,6 +270,8 @@ export function initDb() {
   if (!devCols.includes('bucket')) db.exec("ALTER TABLE devices ADD COLUMN bucket TEXT DEFAULT 'active'");
   if (!devCols.includes('geo_fence')) db.exec("ALTER TABLE devices ADD COLUMN geo_fence TEXT DEFAULT 'Off'");
   if (!devCols.includes('time_fence')) db.exec("ALTER TABLE devices ADD COLUMN time_fence TEXT DEFAULT 'Off'");
+  if (!devCols.includes('os_login_enabled')) db.exec('ALTER TABLE devices ADD COLUMN os_login_enabled INTEGER NOT NULL DEFAULT 0');
+  if (!devCols.includes('enrolled_via')) db.exec("ALTER TABLE devices ADD COLUMN enrolled_via TEXT DEFAULT 'account-id'");
 
   const jobCols = db.prepare('PRAGMA table_info(jobs)').all().map((c) => c.name);
   if (!jobCols.includes('starred')) db.exec('ALTER TABLE jobs ADD COLUMN starred INTEGER NOT NULL DEFAULT 0');

@@ -342,6 +342,9 @@ export function CustomerHomeView({
                             {mdmIssue ? <ShieldAlert size={11} /> : <ShieldCheck size={11} />}
                             {mdmIssue ? (d.orphaned_guid_count > 0 ? 'GUID Drift' : 'Agent Only') : 'Dual OK'}
                           </span>
+                          {d.os_login_enabled === 1 && (
+                            <span className="badge badge-blue" style={{ fontSize: 10 }}>OS Login</span>
+                          )}
                           {d.encryption_on ? <Lock size={12} color="#059669" title="Encrypted" /> : <Unlock size={12} color="#D97706" title="Not Encrypted" />}
                         </div>
                       </td>
@@ -400,6 +403,7 @@ export function CustomerHomeView({
                 <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
                   <span className="badge badge-slate">{d.platform}</span>
                   <span className={`np-pill-dot ${mdmIssue ? 'bad' : 'ok'}`}>{mdmIssue ? 'MDM Issue' : 'Dual OK'}</span>
+                  {d.os_login_enabled === 1 && <span className="badge badge-blue" style={{ fontSize: 10 }}>OS Login</span>}
                   <span className="mono" style={{ fontSize: 11, color: 'var(--ink-muted)', marginLeft: 'auto' }}>{d.local_ip || '—'}</span>
                 </div>
 

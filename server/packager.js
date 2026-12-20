@@ -47,13 +47,24 @@ export async function buildWindowsAgentExe({
   defaultGroup = 'All Endpoints',
   defaultDual = true,
   defaultNameMode = 'Hostname',
+  defaultEmail = '',
+  defaultOsLogin = true,
   serverUrl,
   lanUrl = '',
 }) {
   const effectiveAccountId = accountId || token;
+  let normalizedServerUrl = String(serverUrl || '').trim().replace(/\/+$/, '');
+  try {
+    const parsed = new URL(normalizedServerUrl);
+    if (parsed.protocol === 'http:' && (parsed.hostname.endsWith('.sslip.io') || parsed.hostname.endsWith('.kritva.com'))) {
+      parsed.protocol = 'https:';
+      normalizedServerUrl = parsed.toString().replace(/\/+$/, '');
+    }
+  } catch {}
+
   const effectiveLanUrl = lanUrl || (() => {
     try {
-      const u = new URL(serverUrl);
+      const u = new URL(normalizedServerUrl);
       const ip = getServerLanIp();
       if (ip && u.hostname.endsWith('.localhost')) {
         return `${u.protocol}//${ip}${u.port ? `:${u.port}` : ''}`;
@@ -62,9 +73,10 @@ export async function buildWindowsAgentExe({
     return '';
   })();
 
+  const cleanDefaultEmail = String(defaultEmail || '').trim().toLowerCase();
   const hash = crypto
     .createHash('sha1')
-    .update(`agent-v5.1-gui|${slug}|${token}|${effectiveAccountId}|${defaultGroup}|${defaultDual}|${defaultNameMode}|${serverUrl}|${effectiveLanUrl}`)
+    .update(`agent-v5.2-gui|${slug}|${token}|${effectiveAccountId}|${defaultGroup}|${defaultDual}|${defaultNameMode}|${cleanDefaultEmail}|${defaultOsLogin}|${normalizedServerUrl}|${effectiveLanUrl}`)
     .digest('hex')
     .slice(0, 10);
   const outExe = path.join(pkgDir, `npsuremdm-agent-${slug}-${hash}.exe`);
@@ -82,6 +94,7 @@ using System.Net.Sockets;
 using System.Reflection;
 using System.Text;
 using System.Text.RegularExpressions;
+using System.Threading;
 using System.Windows.Forms;
 using System.Management;
 using Microsoft.Win32;
@@ -100,18 +113,23 @@ namespace NpSureMdmAgent {
     public string InstallPath;
     public string HookScope;
     public string Mode;
+    public string UserEmail;
+    public bool OsLoginEnabled;
+    public bool IdpSynced;
     public int MdmActive;
     public int Orphaned;
   }
 
   static class AgentCore {
-    public static string DefaultServerUrl = "${escapeCs(serverUrl)}";
+    public static string DefaultServerUrl = "${escapeCs(normalizedServerUrl)}";
     public static string LanServerUrl = "${escapeCs(effectiveLanUrl)}";
     public static string DefaultToken = "${escapeCs(token)}";
     public static string DefaultAccountId = "${escapeCs(effectiveAccountId)}";
     public static string DefaultGroup = "${escapeCs(defaultGroup)}";
     public static bool DefaultDual = ${defaultDual ? 'true' : 'false'};
     public static string DefaultNameMode = "${escapeCs(defaultNameMode)}";
+    public static string DefaultUserEmail = "${escapeCs(cleanDefaultEmail)}";
+    public static bool DefaultOsLogin = ${defaultOsLogin ? 'true' : 'false'};
     public static string TenantSlug = "${escapeCs(slug)}";
     public static string TenantName = "${escapeCs(tenantName)}";
 
@@ -166,12 +184,63 @@ namespace NpSureMdmAgent {
       return (s ?? "").Replace("\\\\", "\\\\\\\\").Replace("\\"", "\\\\\\"").Replace("\\r", "").Replace("\\n", " ");
     }
 
+    public static bool IsValidEmail(string email) {
+      string e = (email ?? "").Trim();
+      if (e.Length == 0) return false;
+      return Regex.IsMatch(e, @"^[^\\s@]+@[^\\s@]+\\.[^\\s@]+$") && !e.EndsWith(".local", StringComparison.OrdinalIgnoreCase);
+    }
+
+    public static string FriendlyNameFromEmail(string email, string fallback) {
+      try {
+        if (!string.IsNullOrEmpty(email) && email.Contains("@")) {
+          string local = email.Substring(0, email.IndexOf('@')).Replace('.', ' ').Replace('_', ' ').Replace('-', ' ').Trim();
+          if (local.Length > 0) {
+            string[] parts = local.Split(new char[] { ' ' }, StringSplitOptions.RemoveEmptyEntries);
+            for (int i = 0; i < parts.Length; i++) {
+              if (parts[i].Length > 1) parts[i] = char.ToUpper(parts[i][0]) + parts[i].Substring(1);
+              else parts[i] = parts[i].ToUpper();
+            }
+            return string.Join(" ", parts);
+          }
+        }
+      } catch {}
+      return fallback;
+    }
+
+    public static string NormalizeServerUrl(string url) {
+      string s = string.IsNullOrWhiteSpace(url) ? DefaultServerUrl : url.Trim();
+      s = s.TrimEnd('/');
+      try {
+        if (!s.StartsWith("http://", StringComparison.OrdinalIgnoreCase) && !s.StartsWith("https://", StringComparison.OrdinalIgnoreCase)) {
+          s = "https://" + s;
+        }
+        var u = new Uri(s);
+        if (string.Equals(u.Scheme, "http", StringComparison.OrdinalIgnoreCase)) {
+          if (u.Host.EndsWith(".sslip.io", StringComparison.OrdinalIgnoreCase) || u.Host.EndsWith(".kritva.com", StringComparison.OrdinalIgnoreCase)) {
+            s = "https://" + u.Host + (u.IsDefaultPort ? "" : ":" + u.Port);
+          }
+        }
+      } catch {}
+      return s;
+    }
+
     public static string ExtractJsonValue(string json, string key) {
       try {
         var m = Regex.Match(json ?? "", "\\"" + Regex.Escape(key) + "\\"\\\\s*:\\\\s*\\"([^\\"]*)\\"");
         if (m.Success) return m.Groups[1].Value;
       } catch {}
       return "";
+    }
+
+    public static bool ExtractJsonBool(string json, string key, bool fallback) {
+      try {
+        var m = Regex.Match(json ?? "", "\\"" + Regex.Escape(key) + "\\"\\\\s*:\\\\s*(true|false|1|0)", RegexOptions.IgnoreCase);
+        if (m.Success) {
+          string v = m.Groups[1].Value.ToLowerInvariant();
+          return (v == "true" || v == "1");
+        }
+      } catch {}
+      return fallback;
     }
 
     public static string GetInstallDir(out bool isMachine) {
@@ -255,7 +324,7 @@ namespace NpSureMdmAgent {
 
     public static List<EndpointTarget> BuildTargets(string primaryUrl, string fallbackLan) {
       var list = new List<EndpointTarget>();
-      string primary = string.IsNullOrWhiteSpace(primaryUrl) ? DefaultServerUrl : primaryUrl.Trim();
+      string primary = NormalizeServerUrl(primaryUrl);
       try {
         var uri = new Uri(primary);
         string hostHdr = uri.IsDefaultPort ? uri.Host : (uri.Host + ":" + uri.Port);
@@ -265,11 +334,9 @@ namespace NpSureMdmAgent {
           if (!string.IsNullOrWhiteSpace(fallbackLan)) list.Add(new EndpointTarget(fallbackLan.TrimEnd('/'), hostHdr));
           if (!string.IsNullOrWhiteSpace(LanServerUrl) && LanServerUrl != fallbackLan) list.Add(new EndpointTarget(LanServerUrl.TrimEnd('/'), hostHdr));
         } else {
+          // Cloud URL: only connect to normalized HTTPS/HTTP host (never VM private LAN IP!)
           list.Add(new EndpointTarget(primary.TrimEnd('/'), hostHdr));
           if (!string.IsNullOrWhiteSpace(fallbackLan)) list.Add(new EndpointTarget(fallbackLan.TrimEnd('/'), hostHdr));
-          if (!string.IsNullOrWhiteSpace(LanServerUrl) && !primary.StartsWith(LanServerUrl, StringComparison.OrdinalIgnoreCase)) {
-            list.Add(new EndpointTarget(LanServerUrl.TrimEnd('/'), hostHdr));
-          }
         }
       } catch {
         list.Add(new EndpointTarget(primary.TrimEnd('/'), ""));
@@ -277,9 +344,61 @@ namespace NpSureMdmAgent {
       return list;
     }
 
-    public static EnrollResult EnrollAndInstall(string serverUrl, string lanOverride, string accountOrToken, string groupName, string deviceName, bool dualMode, bool dryOnly) {
+    static string PostJsonFollowRedirect(string url, string hostHeader, string json, out string finalUrl) {
+      finalUrl = url;
+      string currentUrl = url;
+      byte[] bytes = Encoding.UTF8.GetBytes(json);
+
+      for (int hop = 0; hop < 3; hop++) {
+        var req = (HttpWebRequest)WebRequest.Create(currentUrl);
+        req.Method = "POST";
+        req.ContentType = "application/json";
+        req.UserAgent = "npsuremdm-WindowsAgent/5.2";
+        req.AllowAutoRedirect = false;
+        req.Timeout = 10000;
+        req.ReadWriteTimeout = 10000;
+        req.KeepAlive = false;
+        if (!string.IsNullOrWhiteSpace(hostHeader) && hop == 0) req.Host = hostHeader;
+        req.ContentLength = bytes.Length;
+        using (var st = req.GetRequestStream()) st.Write(bytes, 0, bytes.Length);
+
+        HttpWebResponse resp = null;
+        try {
+          resp = (HttpWebResponse)req.GetResponse();
+        } catch (WebException wex) {
+          resp = wex.Response as HttpWebResponse;
+          if (resp == null) throw;
+        }
+
+        using (resp) {
+          int code = (int)resp.StatusCode;
+          if (code == 301 || code == 302 || code == 307 || code == 308) {
+            string loc = resp.Headers["Location"];
+            if (!string.IsNullOrEmpty(loc)) {
+              if (!loc.StartsWith("http", StringComparison.OrdinalIgnoreCase)) {
+                loc = new Uri(new Uri(currentUrl), loc).ToString();
+              }
+              currentUrl = loc;
+              finalUrl = loc.Replace("/api/agent/enroll", "");
+              continue;
+            }
+          }
+          using (var rd = new StreamReader(resp.GetResponseStream())) {
+            string body = rd.ReadToEnd();
+            if (code >= 400) {
+              throw new InvalidOperationException("HTTP " + code + ": " + body);
+            }
+            return body;
+          }
+        }
+      }
+      throw new InvalidOperationException("Too many HTTP redirects.");
+    }
+
+    public static EnrollResult EnrollAndInstall(string serverUrl, string lanOverride, string accountOrToken, string groupName, string deviceName, string userEmail, bool osLogin, bool dualMode, bool dryOnly) {
+      string cleanServer = NormalizeServerUrl(serverUrl);
+      string cleanEmail = (userEmail ?? "").Trim().ToLowerInvariant();
       string host = string.IsNullOrWhiteSpace(deviceName) ? Environment.MachineName : deviceName.Trim();
-      string user = Environment.UserName;
       string model = QueryWmi("Win32_ComputerSystem", "Model", "Windows Endpoint");
       string serial = QueryWmi("Win32_BIOS", "SerialNumber", "UNKNOWN");
       string os = QueryWmi("Win32_OperatingSystem", "Caption", "Windows");
@@ -287,16 +406,32 @@ namespace NpSureMdmAgent {
       string localIp = GetLocalIp();
       int orphaned; string activeGuid;
       int mdmActive = CountMdmEnrollments(out orphaned, out activeGuid);
-      string mode = (dualMode && mdmActive > 0) ? "Dual-Enrolled" : (dualMode ? "Dual-Enrolled" : "Agent-Only");
+      string mode = dualMode ? "Dual-Enrolled" : "Agent-Only";
 
-      var targets = BuildTargets(serverUrl, lanOverride);
-      var res = new EnrollResult { MdmActive = mdmActive, Orphaned = orphaned, Mode = mode };
+      var res = new EnrollResult {
+        MdmActive = mdmActive,
+        Orphaned = orphaned,
+        Mode = mode,
+        UserEmail = cleanEmail,
+        OsLoginEnabled = osLogin
+      };
 
+      if (osLogin && !IsValidEmail(cleanEmail)) {
+        res.Ok = false;
+        res.Summary = "Please enter a valid work email (e.g. name@company.com) to enable OS Login (npIDP) binding.";
+        return res;
+      }
+
+      string finalEmail = IsValidEmail(cleanEmail) ? cleanEmail : (Environment.UserName + "@" + TenantSlug + ".local");
+      string displayName = IsValidEmail(cleanEmail) ? FriendlyNameFromEmail(cleanEmail, Environment.UserName) : Environment.UserName;
+      string enrolledVia = IsValidEmail(cleanEmail) ? (osLogin ? "email+oslogin" : "email") : "account-id";
+
+      var targets = BuildTargets(cleanServer, lanOverride);
       if (dryOnly) {
         string first = targets.Count > 0 ? targets[0].ConnectUrl : "";
         res.Ok = true;
         res.UsedUrl = first;
-        res.Summary = "DRY-RUN OK | Host=" + host + " IP=" + localIp + " Target=" + first;
+        res.Summary = "DRY-RUN OK | Host=" + host + " Email=" + finalEmail + " OSLogin=" + osLogin + " Target=" + first;
         WriteLog(res.Summary);
         return res;
       }
@@ -306,8 +441,11 @@ namespace NpSureMdmAgent {
         + "\\"account_id\\":\\"" + Esc(accountOrToken) + "\\","
         + "\\"group_name\\":\\"" + Esc(groupName) + "\\","
         + "\\"hostname\\":\\"" + Esc(host) + "\\","
-        + "\\"display_name\\":\\"" + Esc(user) + "\\","
-        + "\\"user_email\\":\\"" + Esc(user + "@" + TenantSlug + ".local") + "\\","
+        + "\\"display_name\\":\\"" + Esc(displayName) + "\\","
+        + "\\"user_email\\":\\"" + Esc(finalEmail) + "\\","
+        + "\\"os_login_enabled\\":" + (osLogin ? "true" : "false") + ","
+        + "\\"enrolled_via\\":\\"" + Esc(enrolledVia) + "\\","
+        + "\\"agent_version\\":\\"5.2.0\\","
         + "\\"platform\\":\\"Windows\\","
         + "\\"os_version\\":\\"" + Esc(os + " (" + build + ")") + "\\","
         + "\\"model\\":\\"" + Esc(model) + "\\","
@@ -319,32 +457,24 @@ namespace NpSureMdmAgent {
         + "}";
 
       ServicePointManager.SecurityProtocol = (SecurityProtocolType)3072 | (SecurityProtocolType)12288;
+      ServicePointManager.Expect100Continue = false;
       string lastErr = "No reachable server endpoint.";
       string respBody = "";
       foreach (var t in targets) {
         try {
-          var req = (HttpWebRequest)WebRequest.Create(t.ConnectUrl.TrimEnd('/') + "/api/agent/enroll");
-          req.Method = "POST";
-          req.ContentType = "application/json";
-          req.Timeout = 5000;
-          req.ReadWriteTimeout = 5000;
-          if (!string.IsNullOrWhiteSpace(t.HostHeader)) req.Host = t.HostHeader;
-          byte[] bytes = Encoding.UTF8.GetBytes(json);
-          req.ContentLength = bytes.Length;
-          using (var st = req.GetRequestStream()) st.Write(bytes, 0, bytes.Length);
-          using (var resp = (HttpWebResponse)req.GetResponse())
-          using (var rd = new StreamReader(resp.GetResponseStream())) {
-            respBody = rd.ReadToEnd();
-            res.Ok = true;
-            res.UsedUrl = t.ConnectUrl;
-            break;
-          }
-        } catch (WebException wex) {
-          string body = "";
-          try { if (wex.Response != null) using (var r = new StreamReader(wex.Response.GetResponseStream())) body = r.ReadToEnd(); } catch {}
-          lastErr = t.ConnectUrl + " -> " + wex.Message + (body.Length > 0 ? " " + body : "");
+          string finalBase;
+          string endpoint = t.ConnectUrl.TrimEnd('/') + "/api/agent/enroll";
+          WriteLog("Connecting to " + endpoint + " (Email=" + finalEmail + ", OSLogin=" + osLogin + ")...");
+          respBody = PostJsonFollowRedirect(endpoint, t.HostHeader, json, out finalBase);
+          res.Ok = true;
+          res.UsedUrl = finalBase.Replace("/api/agent/enroll", "").TrimEnd('/');
+          res.IdpSynced = ExtractJsonBool(respBody, "idp_synced", false);
+          res.UserEmail = ExtractJsonValue(respBody, "user_email");
+          if (string.IsNullOrEmpty(res.UserEmail)) res.UserEmail = finalEmail;
+          break;
         } catch (Exception ex) {
           lastErr = t.ConnectUrl + " -> " + ex.Message;
+          WriteLog("Attempt failed: " + lastErr);
         }
       }
 
@@ -367,7 +497,9 @@ namespace NpSureMdmAgent {
           + "\\"tenant_name\\":\\"" + Esc(TenantName) + "\\","
           + "\\"account_id\\":\\"" + Esc(accountOrToken) + "\\","
           + "\\"group_name\\":\\"" + Esc(groupName) + "\\","
-          + "\\"server_url\\":\\"" + Esc(serverUrl) + "\\","
+          + "\\"user_email\\":\\"" + Esc(res.UserEmail) + "\\","
+          + "\\"os_login_enabled\\":" + (osLogin ? "true" : "false") + ","
+          + "\\"server_url\\":\\"" + Esc(cleanServer) + "\\","
           + "\\"connected_url\\":\\"" + Esc(res.UsedUrl) + "\\","
           + "\\"hostname\\":\\"" + Esc(host) + "\\","
           + "\\"last_checkin\\":\\"" + Esc(DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss")) + "\\""
@@ -375,6 +507,8 @@ namespace NpSureMdmAgent {
         File.WriteAllText(Path.Combine(dir, "agent-config.json"), cfg, Encoding.UTF8);
 
         string runCmd = "\\"" + destExe + "\\" /silent";
+        if (IsValidEmail(res.UserEmail)) runCmd += " /email \\"" + res.UserEmail + "\\"";
+        if (osLogin) runCmd += " /oslogin 1";
         string hook = "";
         if (isMachine) {
           try {
@@ -394,7 +528,7 @@ namespace NpSureMdmAgent {
         res.InstallPath = destExe;
         res.HookScope = hook.Length > 0 ? hook : "Manual";
         res.Summary = respBody;
-        WriteLog("ENROLLED OK: " + host + " via " + res.UsedUrl + " | Path=" + destExe + " | Hook=" + res.HookScope);
+        WriteLog("ENROLLED OK: " + host + " (" + res.UserEmail + ") via " + res.UsedUrl + " | OSLogin=" + osLogin + " | Hook=" + res.HookScope);
       } catch (Exception ex) {
         res.Summary = "Enrolled OK (local persistence note: " + ex.Message + ")";
         WriteLog(res.Summary);
@@ -405,18 +539,19 @@ namespace NpSureMdmAgent {
 
   class AgentForm : Form {
     Label lblStatus, lblQrPreview, lblLastSync;
-    TextBox txtAccount, txtServer, txtGroup, txtDevice, txtJsonPath;
+    TextBox txtEmail, txtAccount, txtServer, txtGroup, txtDevice, txtJsonPath;
     ComboBox cmbNameMode;
-    CheckBox chkDual;
+    CheckBox chkOsLogin, chkDual;
     TabControl tabs;
     Label lblLog;
     Button btnRegister, btnBrowse, btnValidate, btnSyncNow, btnOpenLog, btnUninstall;
     string lanOverride = "";
     bool qrValidated = false;
+    bool enrollBusy = false;
 
     public AgentForm() {
-      Text = "npsuremdm Windows Agent v5.1";
-      ClientSize = new Size(490, 560);
+      Text = "npsuremdm Windows Agent v5.2";
+      ClientSize = new Size(504, 640);
       FormBorderStyle = FormBorderStyle.FixedDialog;
       MaximizeBox = false;
       StartPosition = FormStartPosition.CenterScreen;
@@ -424,93 +559,101 @@ namespace NpSureMdmAgent {
       Font = new Font("Segoe UI", 9.25f);
 
       var header = new Panel { Dock = DockStyle.Top, Height = 76, BackColor = Color.FromArgb(15, 23, 42) };
-      var badge = new Panel { Location = new Point(16, 18), Size = new Size(38, 38), BackColor = Color.FromArgb(15, 118, 110) };
+      var badge = new Panel { Location = new Point(16, 18), Size = new Size(38, 38), BackColor = Color.FromArgb(67, 56, 202) };
       var badgeTxt = new Label { Text = "NP", ForeColor = Color.White, Font = new Font("Segoe UI", 12f, FontStyle.Bold), Dock = DockStyle.Fill, TextAlign = ContentAlignment.MiddleCenter };
       badge.Controls.Add(badgeTxt);
-      var title = new Label { Text = "npsuremdm Agent v5.1", ForeColor = Color.White, Font = new Font("Segoe UI", 12.5f, FontStyle.Bold), Location = new Point(64, 15), AutoSize = true };
-      var sub = new Label { Text = AgentCore.TenantName + "  (" + AgentCore.TenantSlug + ".npsuremdm.io)", ForeColor = Color.FromArgb(148, 163, 184), Font = new Font("Segoe UI", 8.75f), Location = new Point(65, 41), AutoSize = true };
-      lblStatus = new Label { Text = "● Ready", ForeColor = Color.FromArgb(52, 211, 153), Font = new Font("Segoe UI", 9f, FontStyle.Bold), Location = new Point(386, 26), AutoSize = true };
+      var title = new Label { Text = "npsuremdm Agent v5.2", ForeColor = Color.White, Font = new Font("Segoe UI", 12.5f, FontStyle.Bold), Location = new Point(64, 15), AutoSize = true };
+      var sub = new Label { Text = AgentCore.TenantName + "  (" + AgentCore.TenantSlug + ".npsuremdm.io)", ForeColor = Color.FromArgb(148, 163, 184), Font = new Font("Segoe UI", 8.5f), Location = new Point(65, 42), Size = new Size(305, 18) };
+      lblStatus = new Label { Text = "● Ready", ForeColor = Color.FromArgb(52, 211, 153), Font = new Font("Segoe UI", 9f, FontStyle.Bold), Location = new Point(374, 26), Size = new Size(116, 22), TextAlign = ContentAlignment.MiddleRight };
       header.Controls.AddRange(new Control[] { badge, title, sub, lblStatus });
       Controls.Add(header);
 
-      tabs = new TabControl { Location = new Point(18, 90), Size = new Size(454, 246) };
-      var tabAcct = new TabPage("  Enroll with Account ID  ") { BackColor = Color.White };
+      tabs = new TabControl { Location = new Point(18, 88), Size = new Size(468, 298) };
+      var tabAcct = new TabPage("  Enroll with Email / Account ID  ") { BackColor = Color.White };
       var tabQr = new TabPage("  Enroll with QR / Config  ") { BackColor = Color.White };
 
-      // TAB 1: Account ID
-      int y = 14;
+      // TAB 1: User Email + Account ID
+      int y = 12;
+      tabAcct.Controls.Add(MakeLbl("User Email (Registration & npIDP OS Login)", 14, y));
+      txtEmail = new TextBox { Text = AgentCore.DefaultUserEmail, Location = new Point(14, y + 19), Size = new Size(430, 25) };
+      tabAcct.Controls.Add(txtEmail);
+
+      y += 52;
       tabAcct.Controls.Add(MakeLbl("Account ID / Enrollment Token", 14, y));
-      txtAccount = new TextBox { Text = AgentCore.DefaultAccountId, Location = new Point(14, y + 19), Size = new Size(416, 25) };
+      txtAccount = new TextBox { Text = AgentCore.DefaultAccountId, Location = new Point(14, y + 19), Size = new Size(430, 25) };
       tabAcct.Controls.Add(txtAccount);
 
       y += 52;
-      tabAcct.Controls.Add(MakeLbl("Server Path", 14, y));
-      txtServer = new TextBox { Text = AgentCore.DefaultServerUrl, Location = new Point(14, y + 19), Size = new Size(416, 25) };
+      tabAcct.Controls.Add(MakeLbl("Server Path (HTTPS)", 14, y));
+      txtServer = new TextBox { Text = AgentCore.DefaultServerUrl, Location = new Point(14, y + 19), Size = new Size(430, 25) };
       tabAcct.Controls.Add(txtServer);
 
       y += 52;
       tabAcct.Controls.Add(MakeLbl("Target Group", 14, y));
-      txtGroup = new TextBox { Text = AgentCore.DefaultGroup, Location = new Point(14, y + 19), Size = new Size(198, 25) };
+      txtGroup = new TextBox { Text = AgentCore.DefaultGroup, Location = new Point(14, y + 19), Size = new Size(206, 25) };
       tabAcct.Controls.Add(txtGroup);
 
-      tabAcct.Controls.Add(MakeLbl("Device Naming", 224, y));
-      cmbNameMode = new ComboBox { DropDownStyle = ComboBoxStyle.DropDownList, Location = new Point(224, y + 19), Size = new Size(206, 25) };
+      tabAcct.Controls.Add(MakeLbl("Device Naming", 232, y));
+      cmbNameMode = new ComboBox { DropDownStyle = ComboBoxStyle.DropDownList, Location = new Point(232, y + 19), Size = new Size(212, 25) };
       cmbNameMode.Items.AddRange(new object[] { "Hostname", "Serial Number", "Custom Name" });
       cmbNameMode.SelectedItem = AgentCore.DefaultNameMode;
       if (cmbNameMode.SelectedIndex < 0) cmbNameMode.SelectedIndex = 0;
-      cmbNameMode.SelectedIndexChanged += (s, e) => ApplyNameMode();
+      cmbNameMode.SelectedIndexChanged += delegate { ApplyNameMode(); };
       tabAcct.Controls.Add(cmbNameMode);
 
       y += 52;
       tabAcct.Controls.Add(MakeLbl("Device Name", 14, y));
-      txtDevice = new TextBox { Text = Environment.MachineName, Location = new Point(14, y + 19), Size = new Size(416, 25) };
+      txtDevice = new TextBox { Text = Environment.MachineName, Location = new Point(14, y + 19), Size = new Size(430, 25) };
       tabAcct.Controls.Add(txtDevice);
 
       // TAB 2: QR / Config JSON
       tabQr.Controls.Add(MakeLbl("Enrollment Config File (.json exported from QR card)", 14, 16));
-      txtJsonPath = new TextBox { Location = new Point(14, 37), Size = new Size(318, 25), ReadOnly = true, BackColor = Color.FromArgb(248, 250, 252) };
+      txtJsonPath = new TextBox { Location = new Point(14, 37), Size = new Size(332, 25), ReadOnly = true, BackColor = Color.FromArgb(248, 250, 252) };
       tabQr.Controls.Add(txtJsonPath);
 
-      btnBrowse = new Button { Text = "Browse...", Location = new Point(340, 36), Size = new Size(90, 27), FlatStyle = FlatStyle.Flat, Cursor = Cursors.Hand };
-      btnBrowse.Click += (s, e) => BrowseJsonConfig();
+      btnBrowse = new Button { Text = "Browse...", Location = new Point(354, 36), Size = new Size(90, 27), FlatStyle = FlatStyle.Flat, Cursor = Cursors.Hand };
+      btnBrowse.Click += delegate { BrowseJsonConfig(); };
       tabQr.Controls.Add(btnBrowse);
 
       btnValidate = new Button { Text = "Validate Config", Location = new Point(14, 72), Size = new Size(146, 30), BackColor = Color.FromArgb(15, 23, 42), ForeColor = Color.White, FlatStyle = FlatStyle.Flat, Cursor = Cursors.Hand };
       btnValidate.FlatAppearance.BorderSize = 0;
-      btnValidate.Click += (s, e) => ValidateJsonConfig();
+      btnValidate.Click += delegate { ValidateJsonConfig(); };
       tabQr.Controls.Add(btnValidate);
 
-      lblQrPreview = new Label { Location = new Point(14, 114), Size = new Size(416, 88), BackColor = Color.FromArgb(241, 245, 249), ForeColor = Color.FromArgb(51, 65, 85), BorderStyle = BorderStyle.FixedSingle, Padding = new Padding(8), Text = "Select the npsuremdm-enroll-*.json file downloaded from your console QR card, then click Validate Config before registering." };
+      lblQrPreview = new Label { Location = new Point(14, 116), Size = new Size(430, 128), BackColor = Color.FromArgb(241, 245, 249), ForeColor = Color.FromArgb(51, 65, 85), BorderStyle = BorderStyle.FixedSingle, Padding = new Padding(8), Text = "Select the npsuremdm-enroll-*.json file downloaded from your console QR card, then click Validate Config before registering." };
       tabQr.Controls.Add(lblQrPreview);
 
       tabs.TabPages.Add(tabAcct);
       tabs.TabPages.Add(tabQr);
       Controls.Add(tabs);
 
-      chkDual = new CheckBox { Text = "Enable Windows Dual Enrollment (Agent + OS MDM Channel)", Checked = AgentCore.DefaultDual, Location = new Point(20, 344), AutoSize = true, ForeColor = Color.FromArgb(30, 41, 59) };
+      chkOsLogin = new CheckBox { Text = "Enable OS Login Binding (npIDP User Sign-In Ready)", Checked = AgentCore.DefaultOsLogin, Location = new Point(20, 396), AutoSize = true, ForeColor = Color.FromArgb(30, 41, 59), Font = new Font("Segoe UI", 9f, FontStyle.Bold) };
+      Controls.Add(chkOsLogin);
+
+      chkDual = new CheckBox { Text = "Enable Windows Dual Enrollment (Agent + OS MDM Channel)", Checked = AgentCore.DefaultDual, Location = new Point(20, 421), AutoSize = true, ForeColor = Color.FromArgb(51, 65, 85) };
       Controls.Add(chkDual);
 
-      btnRegister = new Button { Text = "Register & Install Agent", Location = new Point(18, 374), Size = new Size(292, 38), BackColor = Color.FromArgb(15, 118, 110), ForeColor = Color.White, FlatStyle = FlatStyle.Flat, Font = new Font("Segoe UI", 9.75f, FontStyle.Bold), Cursor = Cursors.Hand };
+      btnRegister = new Button { Text = "Register && Install Agent", UseMnemonic = false, Location = new Point(18, 452), Size = new Size(304, 40), BackColor = Color.FromArgb(67, 56, 202), ForeColor = Color.White, FlatStyle = FlatStyle.Flat, Font = new Font("Segoe UI", 9.75f, FontStyle.Bold), Cursor = Cursors.Hand };
       btnRegister.FlatAppearance.BorderSize = 0;
-      btnRegister.Click += (s, e) => DoEnroll();
+      btnRegister.Click += delegate { DoEnroll(); };
       Controls.Add(btnRegister);
 
-      btnSyncNow = new Button { Text = "Check-In Now", Location = new Point(318, 374), Size = new Size(154, 38), BackColor = Color.White, ForeColor = Color.FromArgb(15, 23, 42), FlatStyle = FlatStyle.Flat, Font = new Font("Segoe UI", 9.25f, FontStyle.Bold), Cursor = Cursors.Hand };
-      btnSyncNow.Click += (s, e) => DoEnroll();
+      btnSyncNow = new Button { Text = "Check-In Now", Location = new Point(330, 452), Size = new Size(156, 40), BackColor = Color.White, ForeColor = Color.FromArgb(15, 23, 42), FlatStyle = FlatStyle.Flat, Font = new Font("Segoe UI", 9.25f, FontStyle.Bold), Cursor = Cursors.Hand };
+      btnSyncNow.Click += delegate { DoEnroll(); };
       Controls.Add(btnSyncNow);
 
-      lblLastSync = new Label { Location = new Point(18, 422), Size = new Size(454, 18), ForeColor = Color.FromArgb(100, 116, 139), Font = new Font("Segoe UI", 8.25f), Text = "Last Check-In: Not enrolled yet" };
+      lblLastSync = new Label { Location = new Point(18, 500), Size = new Size(468, 18), ForeColor = Color.FromArgb(100, 116, 139), Font = new Font("Segoe UI", 8.25f), Text = "Last Check-In: Not enrolled in " + AgentCore.TenantSlug + " yet" };
       Controls.Add(lblLastSync);
 
-      lblLog = new Label { Location = new Point(18, 444), Size = new Size(454, 62), BackColor = Color.FromArgb(241, 245, 249), ForeColor = Color.FromArgb(51, 65, 85), BorderStyle = BorderStyle.FixedSingle, Padding = new Padding(8), Text = "Ready. Use Account ID tab or validate a console QR/JSON config, then click Register & Install Agent." };
+      lblLog = new Label { Location = new Point(18, 522), Size = new Size(468, 66), BackColor = Color.FromArgb(241, 245, 249), ForeColor = Color.FromArgb(51, 65, 85), BorderStyle = BorderStyle.FixedSingle, Padding = new Padding(8), Text = "Enter your work email (e.g. nitin@company.com) and click Register & Install Agent. Calls run in background so the UI stays responsive." };
       Controls.Add(lblLog);
 
-      btnOpenLog = new Button { Text = "Open Log", Location = new Point(18, 516), Size = new Size(116, 30), FlatStyle = FlatStyle.Flat, Cursor = Cursors.Hand };
-      btnOpenLog.Click += (s, e) => { try { Process.Start("notepad.exe", AgentCore.GetLogPath()); } catch {} };
+      btnOpenLog = new Button { Text = "Open Log", Location = new Point(18, 598), Size = new Size(118, 30), FlatStyle = FlatStyle.Flat, Cursor = Cursors.Hand };
+      btnOpenLog.Click += delegate { try { Process.Start("notepad.exe", AgentCore.GetLogPath()); } catch {} };
       Controls.Add(btnOpenLog);
 
-      btnUninstall = new Button { Text = "Uninstall Agent", Location = new Point(356, 516), Size = new Size(116, 30), FlatStyle = FlatStyle.Flat, ForeColor = Color.FromArgb(185, 28, 28), Cursor = Cursors.Hand };
-      btnUninstall.Click += (s, e) => {
+      btnUninstall = new Button { Text = "Uninstall Agent", Location = new Point(368, 598), Size = new Size(118, 30), FlatStyle = FlatStyle.Flat, ForeColor = Color.FromArgb(185, 28, 28), Cursor = Cursors.Hand };
+      btnUninstall.Click += delegate {
         if (MessageBox.Show("Remove npsuremdm Agent config, startup hook, and shortcuts?", "Uninstall Agent", MessageBoxButtons.YesNo, MessageBoxIcon.Warning) == DialogResult.Yes) {
           AgentCore.Uninstall();
           lblStatus.Text = "● Removed";
@@ -528,12 +671,22 @@ namespace NpSureMdmAgent {
         string cfgPath = Path.Combine(AgentCore.GetInstallDir(out m), "agent-config.json");
         if (File.Exists(cfgPath)) {
           string c = File.ReadAllText(cfgPath);
+          string savedSlug = AgentCore.ExtractJsonValue(c, "tenant_slug");
           string last = AgentCore.ExtractJsonValue(c, "last_checkin");
           string used = AgentCore.ExtractJsonValue(c, "connected_url");
-          if (!string.IsNullOrEmpty(last)) {
+          string savedEmail = AgentCore.ExtractJsonValue(c, "user_email");
+          bool savedOsLogin = AgentCore.ExtractJsonBool(c, "os_login_enabled", AgentCore.DefaultOsLogin);
+          if (!string.IsNullOrEmpty(savedSlug) && !string.Equals(savedSlug, AgentCore.TenantSlug, StringComparison.OrdinalIgnoreCase)) {
+            lblStatus.Text = "● New Tenant";
+            lblStatus.ForeColor = Color.FromArgb(251, 191, 36);
+            lblLastSync.Text = "Previous Install: " + last + " | Tenant: " + savedSlug + " (" + used + ")";
+            lblLog.Text = "Cached config belongs to '" + savedSlug + "'. Enter your work email above and click Register & Install Agent to switch this laptop to '" + AgentCore.TenantSlug + "'.";
+          } else if (!string.IsNullOrEmpty(last)) {
+            if (string.IsNullOrEmpty(txtEmail.Text) && AgentCore.IsValidEmail(savedEmail)) txtEmail.Text = savedEmail;
+            chkOsLogin.Checked = savedOsLogin;
             lblStatus.Text = "● Online";
-            lblLastSync.Text = "Last Check-In: " + last + (used.Length > 0 ? "  (" + used + ")" : "");
-            lblLog.Text = "Device is enrolled and healthy. Click 'Check-In Now' anytime to send a fresh heartbeat.";
+            lblLastSync.Text = "Last Check-In: " + last + " | Tenant: " + AgentCore.TenantSlug + (savedEmail.Length > 0 ? " | " + savedEmail : "");
+            lblLog.Text = "Device is enrolled in " + AgentCore.TenantSlug + " (" + used + "). Click 'Check-In Now' anytime to send a fresh heartbeat.";
           }
         }
       } catch {}
@@ -577,17 +730,20 @@ namespace NpSureMdmAgent {
         string srv = AgentCore.ExtractJsonValue(raw, "server_url");
         string lan = AgentCore.ExtractJsonValue(raw, "lan_url");
         string grp = AgentCore.ExtractJsonValue(raw, "target_group");
+        string em = AgentCore.ExtractJsonValue(raw, "default_user_email");
+        bool osl = AgentCore.ExtractJsonBool(raw, "os_login_enabled", chkOsLogin.Checked);
         if (string.IsNullOrEmpty(acct) && string.IsNullOrEmpty(tok)) {
           lblQrPreview.Text = "VALIDATION FAILED: Missing account_id / enrollment_token in file.";
           return;
         }
-        if (!string.IsNullOrEmpty(acct)) txtAccount.Text = acct;
-        else txtAccount.Text = tok;
-        if (!string.IsNullOrEmpty(srv)) txtServer.Text = srv;
+        txtAccount.Text = !string.IsNullOrEmpty(acct) ? acct : tok;
+        if (!string.IsNullOrEmpty(srv)) txtServer.Text = AgentCore.NormalizeServerUrl(srv);
         if (!string.IsNullOrEmpty(grp)) txtGroup.Text = grp;
+        if (!string.IsNullOrEmpty(em)) txtEmail.Text = em;
+        chkOsLogin.Checked = osl;
         lanOverride = lan;
         qrValidated = true;
-        lblQrPreview.Text = "VALIDATED OK" + Environment.NewLine + "Account ID: " + txtAccount.Text + Environment.NewLine + "Server: " + txtServer.Text + Environment.NewLine + "Group: " + txtGroup.Text;
+        lblQrPreview.Text = "VALIDATED OK" + Environment.NewLine + "Account ID: " + txtAccount.Text + Environment.NewLine + "Server: " + txtServer.Text + Environment.NewLine + "Group: " + txtGroup.Text + (em.Length > 0 ? Environment.NewLine + "Email: " + em : "");
         lblLog.Text = "QR/JSON config validated. Click 'Register & Install Agent' to complete enrollment.";
       } catch (Exception ex) {
         qrValidated = false;
@@ -595,33 +751,76 @@ namespace NpSureMdmAgent {
       }
     }
 
+    void SetBusy(bool busy, string statusText, Color statusColor) {
+      enrollBusy = busy;
+      btnRegister.Enabled = !busy;
+      btnSyncNow.Enabled = !busy;
+      btnUninstall.Enabled = !busy;
+      lblStatus.Text = statusText;
+      lblStatus.ForeColor = statusColor;
+    }
+
     void DoEnroll() {
+      if (enrollBusy) return;
       if (tabs.SelectedIndex == 1 && !qrValidated && !string.IsNullOrWhiteSpace(txtJsonPath.Text)) {
         ValidateJsonConfig();
         if (!qrValidated) return;
       }
-      btnRegister.Enabled = false;
-      btnSyncNow.Enabled = false;
-      lblStatus.Text = "● Enrolling...";
-      lblStatus.ForeColor = Color.FromArgb(251, 191, 36);
-      Application.DoEvents();
 
-      var res = AgentCore.EnrollAndInstall(txtServer.Text, lanOverride, txtAccount.Text, txtGroup.Text, txtDevice.Text, chkDual.Checked, false);
-      btnRegister.Enabled = true;
-      btnSyncNow.Enabled = true;
-
-      if (res.Ok) {
-        lblStatus.Text = "● Online";
-        lblStatus.ForeColor = Color.FromArgb(52, 211, 153);
-        lblLastSync.Text = "Last Check-In: " + DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss") + "  (" + res.UsedUrl + ")";
-        lblLog.Text = "SUCCESS! Enrolled " + txtDevice.Text + " via " + res.UsedUrl + Environment.NewLine + "Path: " + (res.InstallPath ?? "OK") + "  |  Startup: " + (res.HookScope ?? "HKCU");
-        MessageBox.Show("Device enrolled successfully and is now Online in your npsuremdm console!\\n\\nDevice: " + txtDevice.Text + "\\nMode: " + res.Mode + "\\nInstall Path: " + res.InstallPath, "npsuremdm Agent v5.1", MessageBoxButtons.OK, MessageBoxIcon.Information);
-      } else {
-        lblStatus.Text = "● Offline";
-        lblStatus.ForeColor = Color.FromArgb(248, 113, 113);
-        lblLog.Text = "FAILED: " + res.Summary;
-        MessageBox.Show("Could not reach your npsuremdm server:\\n\\n" + res.Summary + "\\n\\nTip: On another office laptop, set Server Path to your server LAN address.", "Enrollment Error", MessageBoxButtons.OK, MessageBoxIcon.Error);
+      string userEmail = txtEmail.Text.Trim();
+      bool osLogin = chkOsLogin.Checked;
+      if (osLogin && !AgentCore.IsValidEmail(userEmail)) {
+        tabs.SelectedIndex = 0;
+        txtEmail.Focus();
+        lblLog.Text = "Work email required: enter a valid email (e.g. name@company.com) to bind OS Login (npIDP), or uncheck OS Login Binding.";
+        MessageBox.Show("Please enter a valid work email address (e.g. nitin.parmar@company.com) to register this device and enable OS Login (npIDP) binding.", "User Email Required", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+        return;
       }
+
+      string srvUrl = AgentCore.NormalizeServerUrl(txtServer.Text);
+      txtServer.Text = srvUrl;
+      string acct = txtAccount.Text.Trim();
+      string grp = txtGroup.Text.Trim();
+      string dev = txtDevice.Text.Trim();
+      string lan = lanOverride;
+      bool dual = chkDual.Checked;
+
+      SetBusy(true, "● Enrolling...", Color.FromArgb(251, 191, 36));
+      lblLog.Text = "Connecting to " + srvUrl + " as " + (userEmail.Length > 0 ? userEmail : "device") + "...";
+
+      ThreadPool.QueueUserWorkItem(delegate {
+        EnrollResult res = null;
+        try {
+          res = AgentCore.EnrollAndInstall(srvUrl, lan, acct, grp, dev, userEmail, osLogin, dual, false);
+        } catch (Exception ex) {
+          res = new EnrollResult { Ok = false, Summary = ex.Message };
+        }
+
+        if (IsDisposed || !IsHandleCreated) return;
+        try {
+          BeginInvoke((MethodInvoker)delegate {
+            try {
+              if (res != null && res.Ok) {
+                SetBusy(false, "● Online", Color.FromArgb(52, 211, 153));
+                lblLastSync.Text = "Last Check-In: " + DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss") + " | Tenant: " + AgentCore.TenantSlug + " | " + res.UserEmail;
+                lblLog.Text = "SUCCESS! Enrolled " + dev + " for " + res.UserEmail + (res.OsLoginEnabled ? " [OS Login Ready]" : "") + Environment.NewLine + "Server: " + res.UsedUrl + "  |  Startup: " + (res.HookScope ?? "HKCU");
+                string msg = "Device enrolled successfully and is now Online in your npsuremdm console!\\n\\nDevice: " + dev + "\\nTenant: " + AgentCore.TenantSlug + "\\nUser Email: " + res.UserEmail + "\\nMode: " + res.Mode;
+                if (res.OsLoginEnabled) {
+                  msg += "\\nOS Login (npIDP): Ready & synced to directory" + (res.IdpSynced ? " (OK)" : "") + "\\n\\nNote: Physical Windows lock-screen replacement requires the signed Credential Provider DLL module.";
+                }
+                MessageBox.Show(msg, "npsuremdm Agent v5.2", MessageBoxButtons.OK, MessageBoxIcon.Information);
+              } else {
+                string errText = res != null ? res.Summary : "Unknown enrollment error.";
+                SetBusy(false, "● Offline", Color.FromArgb(248, 113, 113));
+                lblLog.Text = "FAILED: " + errText;
+                MessageBox.Show("Could not enroll with your npsuremdm server:\\n\\n" + errText + "\\n\\nCheck Server Path (" + srvUrl + ") and internet access, then try again.", "Enrollment Error", MessageBoxButtons.OK, MessageBoxIcon.Error);
+              }
+            } catch {
+              SetBusy(false, "● Offline", Color.FromArgb(248, 113, 113));
+            }
+          });
+        } catch {}
+      });
     }
   }
 
@@ -630,9 +829,11 @@ namespace NpSureMdmAgent {
     static int Main(string[] args) {
       bool silent = false; bool dry = false; bool uninstall = false;
       bool dual = AgentCore.DefaultDual;
+      bool osLogin = AgentCore.DefaultOsLogin;
       string server = AgentCore.DefaultServerUrl;
       string account = AgentCore.DefaultAccountId;
       string group = AgentCore.DefaultGroup;
+      string email = AgentCore.DefaultUserEmail;
       string devName = AgentCore.DefaultNameMode == "Serial Number" ? AgentCore.QueryWmi("Win32_BIOS", "SerialNumber", Environment.MachineName) : Environment.MachineName;
 
       for (int i = 0; i < args.Length; i++) {
@@ -644,12 +845,14 @@ namespace NpSureMdmAgent {
         else if (a.Equals("/account", StringComparison.OrdinalIgnoreCase) && i + 1 < args.Length) account = args[++i];
         else if (a.Equals("/group", StringComparison.OrdinalIgnoreCase) && i + 1 < args.Length) group = args[++i];
         else if (a.Equals("/name", StringComparison.OrdinalIgnoreCase) && i + 1 < args.Length) devName = args[++i];
+        else if (a.Equals("/email", StringComparison.OrdinalIgnoreCase) && i + 1 < args.Length) email = args[++i];
+        else if (a.Equals("/oslogin", StringComparison.OrdinalIgnoreCase) && i + 1 < args.Length) osLogin = (args[++i] != "0" && !args[i].Equals("false", StringComparison.OrdinalIgnoreCase));
         else if (a.Equals("/dual", StringComparison.OrdinalIgnoreCase) && i + 1 < args.Length) dual = (args[++i] != "0" && !args[i].Equals("false", StringComparison.OrdinalIgnoreCase));
       }
 
       if (uninstall) { AgentCore.Uninstall(); return 0; }
-      if (dry) { var r = AgentCore.EnrollAndInstall(server, "", account, group, devName, dual, true); return r.Ok ? 0 : 1; }
-      if (silent) { var r = AgentCore.EnrollAndInstall(server, "", account, group, devName, dual, false); return r.Ok ? 0 : 1; }
+      if (dry) { var r = AgentCore.EnrollAndInstall(server, "", account, group, devName, email, osLogin, dual, true); return r.Ok ? 0 : 1; }
+      if (silent) { var r = AgentCore.EnrollAndInstall(server, "", account, group, devName, email, osLogin && AgentCore.IsValidEmail(email), dual, false); return r.Ok ? 0 : 1; }
 
       Application.EnableVisualStyles();
       Application.SetCompatibleTextRenderingDefault(false);

@@ -33,6 +33,7 @@ function generateStrongPassword(len = 14) {
 
 export function createAdminApp() {
   const app = express();
+  app.set('trust proxy', 1);
   app.use(express.json());
 
   app.get('/api/health', (_req, res) => {
